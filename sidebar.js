@@ -139,13 +139,11 @@ function buildSR835Controls(body, p) {
   const info = document.createElement('div');
   info.style.cssText = 'font-size:10px;color:var(--text-muted);padding:2px 0;line-height:1.4';
   body.appendChild(info);
-  const show = () => {
-    if (!info.isConnected) return;
+  const timer = setInterval(() => {
+    if (!document.body.contains(body)) return clearInterval(timer);
     const s = sr835Info();
     info.textContent = `${s.status}, ${s.rate} records/s, ${s.records} received, ${s.lost} lost`;
-    setTimeout(show, 500);
-  };
-  show();
+  }, 500);
 }
 
 // ===== Layout =====
