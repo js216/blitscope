@@ -3,6 +3,8 @@
 // Copyright (c) 2026 Jakob Kastelic
 // ===== Synthetic Signal Generators =====
 
+import { sr835Frame } from './sr835.js';
+
 let phase = 0;
 let globalTime = 0;  // absolute time in seconds
 let sensorValues = [22.5, 1013.25, 55.0]; // temp, pressure, humidity
@@ -50,6 +52,7 @@ export function generateFrame(preset, params) {
     case 'pulse': return genPulse(params, n);
     case 'chirp': return genChirp(params, n);
     case 'custom': return genCustom(params, n);
+    case 'sr835': return sr835Frame(4096);
     default: return genSineNoise(params, n);
   }
 }

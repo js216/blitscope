@@ -9,6 +9,7 @@ import { generateFrame, resetGenerators } from './signals.js';
 import { LayoutManager } from './layout.js';
 import { initSidebar, rebuildSidebar } from './sidebar.js';
 import { captureScreenshot, captureCSV } from './capture.js';
+import { sr835Connect } from './sr835.js';
 
 // ===== State =====
 const state = createDefaultState();
@@ -19,6 +20,13 @@ const layoutMgr = new LayoutManager(state, handleSidebarAction);
 
 // ===== Init =====
 function init() {
+  // ?sr835=<address> opens the instrument's stream at once.
+  const address = new URLSearchParams(location.search).get('sr835');
+  if (address) {
+    state.preset = 'sr835';
+    state.signalParams.sr835Address = address;
+    sr835Connect(address, (r) => { state.signalParams.sampleRate = r; });
+  }
   initTheme(state);
   layoutMgr.rebuild();
   initSidebar(state, layoutMgr.getPanels(), handleSidebarAction);

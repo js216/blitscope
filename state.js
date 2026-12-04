@@ -79,6 +79,7 @@ export function createDefaultState() {
       sweepRate: 0.5,
       customFormula: 'sin(2*PI*20*t) + 0.3*sin(2*PI*55*t)',
       customError: '',
+      sr835Address: '172.25.70.44',
     },
 
     perf: {
@@ -100,6 +101,7 @@ export const PRESETS = [
   { id: 'pulse', name: 'Pulse Train' },
   { id: 'chirp', name: 'Chirp Signal' },
   { id: 'custom', name: 'Custom Formula' },
+  { id: 'sr835', name: 'SR835 (live)' },
 ];
 
 export const PLOT_TYPES = ['cartesian', 'scatter', 'polar'];

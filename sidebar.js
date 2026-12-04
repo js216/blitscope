@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Jakob Kastelic
 // ===== Sidebar Controls =====
 
+import { sr835Connect, sr835Info } from './sr835.js';
 import {
   PRESETS, PLOT_TYPES, UPDATE_MODES, DISPLAY_MODES,
   SCALING_MODES, COLOR_MAPS, TRACE_COLORS, createDefaultPlot, notify,
@@ -66,6 +67,11 @@ function buildSignalControls(body) {
   addSelect(body, 'Preset', PRESETS.map(p => p.id), currentState.preset,
     PRESETS.map(p => p.name), (v) => { currentState.preset = v; triggerUpdate(); });
 
+  if (currentState.preset === 'sr835') {
+    buildSR835Controls(body, p);
+    return;
+  }
+
   addRange(body, 'Points/Frame', p.pointsPerFrame, 64, 4096, 64,
     (v) => { p.pointsPerFrame = v; });
 
@@ -117,6 +123,29 @@ function buildSignalControls(body) {
   });
   row.appendChild(runBtn);
   body.appendChild(row);
+}
+
+// The instrument's address, a Connect button, and what the stream does.
+function buildSR835Controls(body, p) {
+  addInput(body, 'Address', p.sr835Address, (v) => { p.sr835Address = v.trim(); });
+  const row = document.createElement('div');
+  row.className = 'control-row';
+  const btn = document.createElement('button');
+  btn.textContent = 'Connect';
+  btn.style.flex = '1';
+  btn.addEventListener('click', () => sr835Connect(p.sr835Address, (r) => { p.sampleRate = r; }));
+  row.appendChild(btn);
+  body.appendChild(row);
+  const info = document.createElement('div');
+  info.style.cssText = 'font-size:10px;color:var(--text-muted);padding:2px 0;line-height:1.4';
+  body.appendChild(info);
+  const show = () => {
+    if (!info.isConnected) return;
+    const s = sr835Info();
+    info.textContent = `${s.status}, ${s.rate} records/s, ${s.records} received, ${s.lost} lost`;
+    setTimeout(show, 500);
+  };
+  show();
 }
 
 // ===== Layout =====
