@@ -4,6 +4,7 @@
 // ===== Sidebar Controls =====
 
 import { sr835Connect, sr835Info } from './sr835.js';
+import { validLim } from './plot.js';
 import {
   PRESETS, PLOT_TYPES, UPDATE_MODES, DISPLAY_MODES,
   SCALING_MODES, COLOR_MAPS, TRACE_COLORS, createDefaultPlot, notify,
@@ -327,7 +328,48 @@ function buildAxisControls(body, plotIdx) {
     }
 
     addCheckbox(body, 'Log', axis.log, (v) => { axis.log = v; });
+    addLimits(body, plot, label.toLowerCase());
   }
+}
+
+// The axis's low and high limit, laid over its scaling; empty is auto and
+// shows the auto range greyed. The fields follow a drag on the plot.
+function addLimits(body, plot, axis) {
+  const key = axis + 'Lim';
+  const row = document.createElement('div');
+  row.className = 'control-row';
+  const lbl = document.createElement('span');
+  lbl.className = 'control-label';
+  lbl.textContent = 'Limits';
+  row.appendChild(lbl);
+  const fields = [0, 1].map(() => {
+    const inp = document.createElement('input');
+    inp.type = 'number';
+    inp.style.width = '64px';
+    row.appendChild(inp);
+    return inp;
+  });
+  body.appendChild(row);
+  const shown = () => {
+    const v = currentPlots.find(p => p.config === plot)?.viewport;
+    return v ? [v[axis + 'Min'], v[axis + 'Max']] : ['', ''];
+  };
+  for (const inp of fields) {
+    inp.addEventListener('change', () => {
+      if (inp.value === '') { plot[key] = null; return; }
+      const [lo, hi] = fields.map((f, i) => f.value === '' ? shown()[i] : parseFloat(f.value));
+      if (validLim(lo, hi)) plot[key] = [lo, hi];
+    });
+  }
+  const show = (x) => (x === '' ? '' : String(+x.toPrecision(5)));
+  const timer = setInterval(() => {
+    if (!document.body.contains(row)) return clearInterval(timer);
+    const lim = plot[key], auto = shown();
+    fields.forEach((f, i) => {
+      f.placeholder = show(auto[i]);
+      if (f !== document.activeElement) f.value = lim ? show(lim[i]) : '';
+    });
+  }, 200);
 }
 
 // ===== Trace Controls =====

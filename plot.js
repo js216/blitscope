@@ -11,6 +11,11 @@ import { TRACE_COLORS } from './state.js';
 import { fft, magnitudeSpectrum, applyWindow, nextPow2 } from './fft.js';
 import { computeDerivedTraces, computeStats } from './analysis.js';
 
+// Whether [lo, hi] can be an axis: a span the tick loop can step through.
+export function validLim(lo, hi) {
+  return hi - lo > 1e-9 * Math.max(Math.abs(lo), Math.abs(hi));
+}
+
 export class PlotPanel {
   constructor(plotConfig, container) {
     this.config = plotConfig;
@@ -19,10 +24,111 @@ export class PlotPanel {
     this.viewport = { xMin: 0, xMax: 1, yMin: -1, yMax: 1 };
     this.markers = [];
     this.stripBuffer = new Map(); // traceId -> ring buffer for continuous mode
+    this._mode = plotConfig.displayMode;
 
     this._buildDOM();
     this._initRenderer();
     this._setupInteraction();
+    this._setupGesture();
+  }
+
+  // A gesture on the plot, as in the SR835's FFT mode: one pointer pans
+  // across or up, never both, the axis set once it has moved SLOP px; two
+  // pinch the scale along the axis they lie on, about the point between
+  // them; two lifted where they came down, or a double-click, give both
+  // axes back to the pane's own scale.
+  _setupGesture() {
+    const SLOP = 20, TAP = 12;
+    const c = this.overlayCanvas;
+    const pts = new Map();
+    let g = null;
+    c.style.touchAction = 'none';
+    const at = (e) => {
+      const r = c.getBoundingClientRect();
+      return [e.clientX - r.left, e.clientY - r.top];
+    };
+    const begin = () => {
+      const start = new Map([...pts].map(([id, p]) => [id, [...p]]));
+      g = { start, v: { ...this.viewport }, area: getPlotArea(c, this.config.type), kind: null, far: false };
+    };
+    c.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (c.style.cursor === 'ns-resize' || pts.size >= 2) return;
+      if (!pts.size) this._panned = false;
+      c.setPointerCapture(e.pointerId);
+      pts.set(e.pointerId, at(e));
+      begin();
+    });
+    c.addEventListener('pointermove', (e) => {
+      if (!pts.has(e.pointerId)) return;
+      pts.set(e.pointerId, at(e));
+      const ids = [...g.start.keys()];
+      const now = ids.map(id => pts.get(id));
+      const was = ids.map(id => g.start.get(id));
+      const { v, area } = g;
+      if (now.some((p, i) => Math.hypot(p[0] - was[i][0], p[1] - was[i][1]) > TAP)) g.far = true;
+      if (ids.length === 1) {
+        const dx = now[0][0] - was[0][0], dy = now[0][1] - was[0][1];
+        if (!g.kind && Math.max(Math.abs(dx), Math.abs(dy)) > SLOP) {
+          g.kind = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
+        }
+        if (g.kind === 'x') {
+          const s = -dx / area.w * (v.xMax - v.xMin);
+          this._put('x', v.xMin + s, v.xMax + s);
+        } else if (g.kind === 'y') {
+          const s = dy / area.h * (v.yMax - v.yMin);
+          this._put('y', v.yMin + s, v.yMax + s);
+        }
+      } else if (ids.length === 2) {
+        const d0 = [was[1][0] - was[0][0], was[1][1] - was[0][1]];
+        const d = [now[1][0] - now[0][0], now[1][1] - now[0][1]];
+        if (!g.kind && Math.abs(Math.hypot(...d) - Math.hypot(...d0)) > SLOP) {
+          g.kind = Math.abs(d0[0]) > Math.abs(d0[1]) ? 'X' : 'Y';
+        }
+        if (g.kind === 'X') {
+          const ratio = Math.abs(d0[0]) / Math.max(Math.abs(d[0]), 8);
+          const f = ((was[0][0] + was[1][0]) / 2 - area.x) / area.w;
+          const mid = v.xMin + f * (v.xMax - v.xMin), span = (v.xMax - v.xMin) * ratio;
+          this._put('x', mid - f * span, mid + (1 - f) * span);
+        } else if (g.kind === 'Y') {
+          const ratio = Math.abs(d0[1]) / Math.max(Math.abs(d[1]), 8);
+          const f = ((was[0][1] + was[1][1]) / 2 - area.y) / area.h;
+          const mid = v.yMax - f * (v.yMax - v.yMin), span = (v.yMax - v.yMin) * ratio;
+          this._put('y', mid - (1 - f) * span, mid + f * span);
+        }
+      }
+    });
+    const lift = (e) => {
+      if (!pts.has(e.pointerId)) return;
+      if (g.start.size === 2 && !g.far && pts.size === 2) this._auto();
+      if (g.kind || g.start.size === 2) this._panned = true;
+      pts.delete(e.pointerId);
+      if (pts.size) begin();
+    };
+    c.addEventListener('pointerup', lift);
+    c.addEventListener('pointercancel', lift);
+    c.addEventListener('dblclick', () => this._auto());
+  }
+
+  _put(axis, lo, hi) {
+    if (validLim(lo, hi)) this.config[axis + 'Lim'] = [lo, hi];
+  }
+
+  _auto() {
+    this.config.xLim = this.config.yLim = null;
+  }
+
+  // The pane's limits laid over its own scale; a change of display gives
+  // the scale back.
+  _hold(v) {
+    const c = this.config;
+    if (this._mode !== c.displayMode) {
+      this._mode = c.displayMode;
+      this._auto();
+    }
+    if (c.xLim) [v.xMin, v.xMax] = c.xLim;
+    if (c.yLim) [v.yMin, v.yMax] = c.yLim;
+    return v;
   }
 
   _buildDOM() {
@@ -79,6 +185,7 @@ export class PlotPanel {
     let _justDraggedTrigger = false;
     this.overlayCanvas.addEventListener('click', (e) => {
       if (_justDraggedTrigger) { _justDraggedTrigger = false; return; }
+      if (this._panned) return;
       const rect = this.overlayCanvas.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
       const mx = e.clientX - rect.left;
@@ -334,6 +441,7 @@ export class PlotPanel {
       this.viewport.yMin = -halfRange;
       this.viewport.yMax = halfRange;
     }
+    this._hold(this.viewport);
 
     // Determine effective display mode.
     // Spectrum and spectrogram require cartesian (FFT on time-domain data).
@@ -383,7 +491,7 @@ export class PlotPanel {
             },
             allSpec
           );
-          this.viewport = specViewport;
+          this.viewport = this._hold(specViewport);
           this.renderer.renderStandard(allSpec, specViewport, 'cartesian');
           // Store spectrum traces for overlay stats/legend
           this._spectrumTraces = allSpec;

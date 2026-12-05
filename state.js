@@ -39,6 +39,8 @@ function createDefaultPlot(id, title, tab = 'default') {
       gridColor: null,
       referenceLines: [],
     },
+    xLim: null,                 // null = auto, else [lo, hi] over the scaling
+    yLim: null,
 
     traces: [],
     derivedTraces: [],
