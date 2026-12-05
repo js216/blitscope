@@ -12,9 +12,22 @@ let nextIndex = -1;
 let lost = 0;
 let rate = 0;
 let status = 'not connected';
+let bytes = 0;      // bytes received
+let mark = { t: 0, bytes: 0 };
+let mbps = 0;
 
 export function sr835Info() {
   return { status, rate, lost, records: written };
+}
+
+// The data received, in Mbit/s, over the last second or so.
+export function sr835Mbps() {
+  const t = performance.now();
+  if (t - mark.t >= 1000) {
+    mbps = (bytes - mark.bytes) * 8e-3 / (t - mark.t);
+    mark = { t, bytes };
+  }
+  return mbps;
 }
 
 // Opens the stream at `address` (host or host:port), turns the stream on
@@ -31,6 +44,7 @@ export function sr835Connect(address, onRate) {
     ws.send('STReam:SRATe?');
   };
   ws.onmessage = (m) => {
+    bytes += typeof m.data === 'string' ? m.data.length : m.data.byteLength;
     if (typeof m.data === 'string') {
       const r = parseFloat(m.data);
       if (r > 0) { rate = r; onRate(r); }

@@ -9,7 +9,7 @@ import { generateFrame, resetGenerators } from './signals.js';
 import { LayoutManager } from './layout.js';
 import { initSidebar, rebuildSidebar } from './sidebar.js';
 import { captureScreenshot, captureCSV } from './capture.js';
-import { sr835Connect } from './sr835.js';
+import { sr835Connect, sr835Mbps } from './sr835.js';
 
 // ===== State =====
 const state = createDefaultState();
@@ -118,6 +118,9 @@ function updatePerfDisplay() {
   document.getElementById('perf-fps').textContent = `${p.fps} FPS`;
   document.getElementById('perf-points').textContent = `${p.pointsPerFrame} pts/f`;
   document.getElementById('perf-draw').textContent = `${p.drawTime.toFixed(1)} ms`;
+  const mbps = document.getElementById('perf-rate');
+  mbps.classList.toggle('hidden', state.preset !== 'sr835');
+  mbps.textContent = `${sr835Mbps().toFixed(1)} Mbit/s`;
   const dropped = document.getElementById('perf-dropped');
   if (p.dropped) dropped.classList.remove('hidden');
   else dropped.classList.add('hidden');
