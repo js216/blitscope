@@ -364,7 +364,7 @@ export class WebGLRenderer {
     this.spectrogramRow = 0;
     this.spectrogramRows = 256;
     this.spectrogramWidth = 512;
-    this.spectrogramData = null;
+    this._resetSpectrogramTexture();
   }
 
   _initGradient() {
