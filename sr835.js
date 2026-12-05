@@ -17,8 +17,8 @@ export function sr835Info() {
   return { status, rate, lost, records: written };
 }
 
-// Opens the stream at `address` (host or host:port), asks the stream's
-// record rate and turns the stream on.
+// Opens the stream at `address` (host or host:port), turns the stream on
+// and asks its record rate, which is 0 while it is off.
 export function sr835Connect(address, onRate) {
   if (ws) ws.close();
   const url = 'ws://' + (address.includes(':') ? address : address + ':9000');
@@ -27,8 +27,8 @@ export function sr835Connect(address, onRate) {
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => {
     status = 'connected';
-    ws.send('STReam:SRATe?');
     ws.send('STReam:ENABle ON');
+    ws.send('STReam:SRATe?');
   };
   ws.onmessage = (m) => {
     if (typeof m.data === 'string') {
