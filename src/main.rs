@@ -65,6 +65,9 @@ fn panes(source: &str) -> [bool; 4] {
 
 enum Cmd {
     Connect(Link),
+    /// Makes the link again after the instrument closed it, as it does
+    /// when its mode changes.
+    Rejoin,
     Disconnect,
     Source(&'static str),
     Rate(i32),
@@ -233,8 +236,14 @@ impl Control {
                             return;
                         }
                     }
+                    // A stream stopped on purpose ends without a word.
+                    Err(_) if flag.load(Ordering::Relaxed) => return,
                     Err(e) => {
-                        let _ = out.send(Msg::StreamGone(e.to_string()));
+                        let why = match e.kind() {
+                            ErrorKind::UnexpectedEof => "the instrument closed the connection".to_string(),
+                            _ => e.to_string(),
+                        };
+                        let _ = out.send(Msg::StreamGone(why));
                         return;
                     }
                 }
@@ -254,6 +263,34 @@ impl Control {
                     Ok(()) => self.rates()?,
                     Err(e) => self.say(format!("{}: {e}", name(&link)), false),
                 }
+            }
+            Cmd::Rejoin => {
+                self.stop_reader();
+                self.dev = None;
+                // Disconnected meanwhile: nothing to make again.
+                let Some(link) = self.link.clone() else { return Ok(()) };
+                let was = self.mode.clone();
+                let start = Instant::now();
+                loop {
+                    thread::sleep(Duration::from_millis(500));
+                    match self.open(&link) {
+                        Ok(()) => break,
+                        Err(e) if start.elapsed() > SWITCH => {
+                            let why = format!("the instrument closed the connection and has not answered for {} s: {e}", SWITCH.as_secs());
+                            self.gone = Some(why.clone());
+                            self.say(why, false);
+                            return Ok(());
+                        }
+                        Err(_) => {}
+                    }
+                }
+                // A program that closes its connections without a change
+                // of mode stopped or was restarted: a fault.
+                match was == self.mode {
+                    true => self.say(format!("the instrument closed the connection with no change of mode ({was}); connected again"), false),
+                    false => self.say(format!("the instrument switched from {was} to {} mode; connected again", self.mode), true),
+                }
+                self.rates()?;
             }
             Cmd::Reread => {}
             Cmd::Disconnect => {
@@ -720,6 +757,9 @@ struct App {
     y_unit: String,
     /// The source Stop ended, which Start streams again.
     stopped: Option<&'static str>,
+    /// The source streamed when the instrument closed the link, while it
+    /// is made again.
+    rejoining: Option<&'static str>,
     /// The SR835s on USB to pick from, by serial number.
     choosing: Vec<String>,
     /// FFT mode's sidebar, and the headers it last asked to be watched.
@@ -1326,6 +1366,7 @@ fn main() -> io::Result<()> {
         awaiting: None,
         y_unit: String::new(),
         stopped: None,
+        rejoining: None,
         choosing: Vec::new(),
         waterfall: view::Waterfall::default(),
         wf_set: WfSet::default(),
@@ -1514,6 +1555,14 @@ fn main() -> io::Result<()> {
             },
             Msg::XGone(e) => return Err(e),
             Msg::Mode(m) => {
+                if let Some(was) = app.rejoining.take() {
+                    let s = match (was, m.as_str()) {
+                        ("ADC", _) => "ADC",
+                        (_, "FFT") => "SPECTRA",
+                        _ => "BOTH",
+                    };
+                    app.pick(s);
+                }
                 app.mode = m;
                 app.readings = [None; 2];
             }
@@ -1577,9 +1626,15 @@ fn main() -> io::Result<()> {
             }
             Msg::Data(d) => app.data(d),
             Msg::StreamGone(e) => {
-                app.source = None;
                 app.wire = None;
                 app.status = (format!("stream ended: {e}"), false);
+                // The link is made again, and the stream picked for the
+                // mode the instrument is in then.
+                app.rejoining = app.source.take();
+                if app.rejoining.is_some() && app.link.is_some() {
+                    app.status = (format!("{e}; connecting again"), true);
+                    app.send(Cmd::Rejoin);
+                }
             }
             Msg::Wire(w) => app.wire = w,
             Msg::Refused => app.source = None,
