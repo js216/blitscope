@@ -1189,7 +1189,8 @@ pub fn spectrum(c: &mut Canvas, whole: Rect, view: &mut View, an: &Analyzed) -> 
     }
     let mut placed = Placed { r, first, end, marks: Vec::new() };
     let x_unit = if time { "s" } else { "Hz" };
-    for (line, m) in marks.iter().enumerate().filter(|_| trace) {
+    let mut table = Vec::new();
+    for m in marks.iter().filter(|_| trace) {
         let t = usize::from(m.source == "SECOND" && traces.len() > 1);
         let i = ((m.at - f0) / step).round();
         if (first..end).contains(&m.at) && (0.0..points as f64).contains(&i) {
@@ -1207,8 +1208,9 @@ pub fn spectrum(c: &mut Canvas, whole: Rect, view: &mut View, an: &Analyzed) -> 
                 _ => vec![traces.get(t).and_then(at)],
             };
         }
-        reading(c, r, line, &m, unit, x_unit);
+        table.push(reading(&m, unit, x_unit));
     }
+    readings(c, r, &table);
     placed
 }
 
@@ -1234,7 +1236,28 @@ fn three(v: f64) -> String {
 /// A marker's reading, the `line`th at the top right of the plot `r`, as
 /// the panel writes it: its number and place on the left, its value and
 /// unit flush right, or a dash off the frequencies shown.
-pub fn reading(c: &mut Canvas, r: Rect, line: usize, m: &Marker, unit: &str, x_unit: &str) {
+/// The markers' readings at the top right of `r` as the panel lays them
+/// out: a table on black, each row's position in one column and its value
+/// ending at the right.
+pub fn readings(c: &mut Canvas, r: Rect, rows: &[(String, String)]) {
+    if rows.is_empty() {
+        return;
+    }
+    let width = |t: &String| 12 * t.chars().count() as i32;
+    let w0 = rows.iter().map(|(p, _)| width(p)).max().unwrap_or(0);
+    let w1 = rows.iter().map(|(_, v)| width(v)).max().unwrap_or(0);
+    let x = r.x + r.w - 8;
+    let wide = w0 + 24 + w1;
+    c.fill(Rect { x: x - wide - 6, y: r.y + 1, w: wide + 13, h: 20 * rows.len() as i32 + 12 }, BACK);
+    for (line, (place, val)) in rows.iter().enumerate() {
+        let y = r.y + 8 + 20 * line as i32;
+        c.text(x - wide, y, 2, place, WHITE);
+        c.text(x - width(val), y, 2, val, WHITE);
+    }
+}
+
+/// A marker's reading: its position and its value.
+pub fn reading(m: &Marker, unit: &str, x_unit: &str) -> (String, String) {
     let (place, val) = match m.difference {
         Some((dx, dv)) => {
             let against = m.relative.strip_prefix('M').unwrap_or("O");
@@ -1249,9 +1272,5 @@ pub fn reading(c: &mut Canvas, r: Rect, line: usize, m: &Marker, unit: &str, x_u
             (format!("{}:  {}", m.n, eng4(m.at, x_unit)), val)
         }
     };
-    let y = r.y + 8 + 20 * line as i32;
-    let vw = 12 * val.chars().count() as i32;
-    let x = r.x + r.w - 8;
-    c.text(x - vw, y, 2, &val, WHITE);
-    c.text(x - vw - 24 - 12 * 14, y, 2, &place, WHITE);
+    (place, val)
 }

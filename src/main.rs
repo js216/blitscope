@@ -1212,9 +1212,8 @@ impl App {
                 // With no spectrum yet the markers still read.
                 None => {
                     c.grid(p, 10, 10);
-                    for (line, m) in self.markers.iter().enumerate() {
-                        view::reading(c, p, line, m, &self.y_unit, "Hz");
-                    }
+                    let rows: Vec<_> = self.markers.iter().map(|m| view::reading(m, &self.y_unit, "Hz")).collect();
+                    view::readings(c, p, &rows);
                 }
             }
             view::waiting(c, p, &self.waiting);
