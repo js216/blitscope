@@ -640,8 +640,9 @@ fn entered(typed: &str, unit: &str) -> Option<f64> {
 
 /// The window's parts, every control on the top line; `lockin` has the
 /// Rate buttons, which only work on the demodulators' stream, and the
-/// lock-in's numbers.
-fn layout(w: i32, h: i32, rate: bool, lockin: bool, info: &str, address: Option<&str>, buttons: &[(&str, &str, bool)]) -> Layout {
+/// lock-in's numbers.  FFT mode has the panel's layout under the controls,
+/// with no status line: its errors go under its plot.
+fn layout(w: i32, h: i32, rate: bool, lockin: bool, fft: bool, info: &str, address: Option<&str>, buttons: &[(&str, &str, bool)]) -> Layout {
     // The address box, but over USB, holds the address and the cursor
     // after it.
     let mut chars = vec![3, 8];
@@ -665,7 +666,10 @@ fn layout(w: i32, h: i32, rate: bool, lockin: bool, info: &str, address: Option<
     let field = address.map(|_| b.remove(2));
     let (usb, eth, disconnect, sources) = (b[0], b[1], b[2], b.drain(3..).collect());
     let status = bottom + 8;
-    let top = status + 24 + if lockin { 2 * 26 + 8 } else { 0 };
+    let top = match fft {
+        true => bottom + 8,
+        false => status + 24 + if lockin { 2 * 26 + 8 } else { 0 },
+    };
     Layout {
         usb,
         eth,
@@ -894,7 +898,7 @@ impl App {
                 let side = Rect { x: plot.x + plot.w - W, w: W, ..plot };
                 (Rect { w: plot.w - W - 8, ..plot }, Some(side), None)
             }
-            Some(_) if self.mode == "FFT" => (plot, None, Some(Rect { x: plot.x + plot.w - 64, y: plot.y - 30, w: 64, h: 26 })),
+            Some(_) if self.mode == "FFT" => (plot, None, Some(Rect { x: plot.x + plot.w - 46, y: plot.y, w: 46, h: 26 })),
             _ => (plot, None, None),
         }
     }
@@ -903,7 +907,7 @@ impl App {
     /// above, the scale's level and step and then the annunciators or a
     /// message; under, the items spread from the start at the left to the
     /// stop at the right.  Returns what is left of `p` for the plot.
-    fn lines(&mut self, c: &mut Canvas, p: Rect) -> Rect {
+    fn lines(&mut self, c: &mut Canvas, p: Rect, menu: i32) -> Rect {
         self.line_hits.clear();
         self.auto_rbw = None;
         if self.mode != "FFT" || self.lines.is_empty() {
@@ -952,7 +956,7 @@ impl App {
             Some(m) => c.text(x + 16, p.y + 6, 2, m, YELLOW),
             None if !notes.is_empty() => {
                 let used: i32 = notes.iter().map(|(n, _)| 12 * chars(n)).sum();
-                let gap = (p.x + p.w - 4 - x - used) / notes.len() as i32;
+                let gap = (p.x + p.w - 4 - menu - x - used) / notes.len() as i32;
                 let mut x = x + gap;
                 for (n, col) in notes {
                     c.text(x, p.y + 6, 2, n, col);
@@ -1175,7 +1179,7 @@ impl App {
 
     fn draw(&mut self, c: &mut Canvas) {
         let buttons = controls(&self.mode, self.source);
-        let l = layout(c.w, c.h, self.rate_works(), self.lockin(), &self.info(), self.typed_address(), &buttons);
+        let l = layout(c.w, c.h, self.rate_works(), self.lockin(), self.mode == "FFT", &self.info(), self.typed_address(), &buttons);
         let on = |usb: bool| match &self.link {
             Some(Link::Usb(_)) => usb,
             Some(Link::Tcp(_)) => !usb,
@@ -1200,7 +1204,9 @@ impl App {
             c.button(stop, if self.stopped.is_some() { "Start" } else { "Stop" }, false);
         }
         c.text(l.info.0, l.info.1, 2, &self.info(), DIM);
-        c.text(l.status.0, l.status.1, 2, &self.status.0, if self.status.1 { DIM } else { BAD });
+        if self.mode != "FFT" {
+            c.text(l.status.0, l.status.1, 2, &self.status.0, if self.status.1 { DIM } else { BAD });
+        }
 
         if self.lockin() {
             for (i, r) in self.readings.iter().enumerate() {
@@ -1219,13 +1225,16 @@ impl App {
         let shown = self.source.map_or(heard.map(recent), panes);
         let demods: Vec<usize> = (0..2).filter(|&i| shown[i]).collect();
         let (p, side, menu) = self.split(l.plot);
-        let p = self.lines(c, p);
+        let p = self.lines(c, p, menu.map_or(0, |m| m.w + 8));
         if let Some(r) = side {
             let meas = self.meas.clone();
             self.side.as_mut().expect("split found it").draw(c, r, &meas);
         }
+        // The panel's menu button: three bars.
         if let Some(b) = menu {
-            c.button(b, "Menu", false);
+            for k in 0..3 {
+                c.fill(Rect { x: b.x + 12, y: b.y + 6 + 6 * k, w: 22, h: 3 }, WHITE);
+            }
         }
         self.drawn.clear();
         if !demods.is_empty() {
@@ -1257,6 +1266,12 @@ impl App {
                 }
             }
             view::waiting(c, p, &self.waiting);
+            // An error, in a line at the plot's bottom.
+            if !self.status.1 && !self.status.0.is_empty() {
+                let r = Rect { x: p.x + 1, y: p.y + p.h - 26, w: p.w - 2, h: 25 };
+                c.fill(r, BACK);
+                c.text(r.x + 8, r.y + 5, 2, &self.status.0, BAD);
+            }
         }
         // The SR835s on USB to pick from, under the USB button.
         for (i, serial) in self.choosing.iter().enumerate() {
@@ -1463,7 +1478,7 @@ fn main() -> io::Result<()> {
                     // A click anywhere but on an item gives up its edit.
                     app.editing = None;
                     let buttons = controls(&app.mode, app.source);
-                    let l = layout(d.w.div_ceil(z as u16) as i32, d.h.div_ceil(z as u16) as i32, app.rate_works(), app.lockin(), &app.info(), app.typed_address(), &buttons);
+                    let l = layout(d.w.div_ceil(z as u16) as i32, d.h.div_ceil(z as u16) as i32, app.rate_works(), app.lockin(), app.mode == "FFT", &app.info(), app.typed_address(), &buttons);
                     let choice = (0..app.choosing.len()).find(|&i| choice_at(&l, i).has(x, y));
                     if let Some(i) = choice {
                         let serial = app.choosing[i].clone();
