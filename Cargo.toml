@@ -1,0 +1,11 @@
+[package]
+name = "blitscope"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+sr835 = { path = "sr835" }
+
+[workspace]
+members = ["sr835"]
