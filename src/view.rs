@@ -1067,6 +1067,44 @@ pub struct Analyzed<'a> {
 /// The instrument's plot has ten divisions down.
 const Y_DIVS: f64 = 10.0;
 
+/// What a pane of the plot draws.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PaneType {
+    Curve,
+    Waterfall,
+    Perspective,
+}
+
+/// The plot's panes, top down: each one's type and its share of the
+/// plot's height, as the waterfall's mode lays them out.
+fn panes_of(mode: &str) -> Vec<(PaneType, f64)> {
+    match mode {
+        "SPLIT" => vec![(PaneType::Curve, 0.4), (PaneType::Waterfall, 0.6)],
+        "FULL" => vec![(PaneType::Waterfall, 1.0)],
+        "PERSPECTIVE" => vec![(PaneType::Perspective, 1.0)],
+        _ => vec![(PaneType::Curve, 1.0)],
+    }
+}
+
+/// The panes' rectangles in `whole`, top down, 4 units apart.
+fn stack(whole: Rect, panes: &[(PaneType, f64)]) -> Vec<(PaneType, Rect)> {
+    let gaps = 4 * (panes.len() as i32 - 1);
+    let mut y = whole.y;
+    panes
+        .iter()
+        .enumerate()
+        .map(|(i, &(kind, share))| {
+            let h = match i + 1 == panes.len() {
+                true => whole.y + whole.h - y,
+                false => ((whole.h - gaps) as f64 * share).round() as i32,
+            };
+            let r = Rect { y, h, ..whole };
+            y += h + 4;
+            (kind, r)
+        })
+        .collect()
+}
+
 /// The spectrum, its markers on the trace they read, and their readings
 /// at the plot's top right, one line a marker, as the instrument shows
 /// them.
@@ -1085,13 +1123,11 @@ pub fn spectrum(c: &mut Canvas, whole: Rect, view: &mut View, an: &Analyzed) -> 
     // The unit as the plot writes it, where the spectrum says.
     let unit = pane.map_or(unit, |p| p.y_unit.as_str());
     let time = s.kind & TIME != 0;
-    let mode = if time { "OFF" } else { set.mode.as_str() };
-    // Split keeps the top two fifths for the spectrum.
-    let r = match mode {
-        "SPLIT" => Rect { h: whole.h * 2 / 5 - 4, ..whole },
-        _ => whole,
-    };
-    let trace = matches!(mode, "OFF" | "SPLIT");
+    // A record has no waterfall.
+    let panes = stack(whole, &panes_of(if time { "OFF" } else { set.mode.as_str() }));
+    // The curve pane the markers and the view act on, else the whole plot.
+    let curve = panes.iter().find(|(k, _)| *k == PaneType::Curve);
+    let (r, trace) = curve.map_or((whole, false), |&(_, r)| (r, true));
     c.grid(r, 10, Y_DIVS as i32);
     let mut traces: Vec<Vec<f32>> = Vec::new();
     // The x axis is in Hz (seconds on a record), over what the analyzer
@@ -1124,11 +1160,12 @@ pub fn spectrum(c: &mut Canvas, whole: Rect, view: &mut View, an: &Analyzed) -> 
     };
     let scale = view.y((scale.0 as f32, scale.1 as f32));
     view.drawn(whole, c.phys(r));
-    match mode {
-        "SPLIT" => rows(c, Rect { y: r.y + r.h + 4, h: whole.h - r.h - 4, ..whole }, wf, set, (first, end), scale),
-        "FULL" => rows(c, whole, wf, set, (first, end), scale),
-        "PERSPECTIVE" => perspective(c, whole, wf, set, (first, end), scale),
-        _ => {}
+    for &(kind, p) in &panes {
+        match kind {
+            PaneType::Waterfall => rows(c, p, wf, set, (first, end), scale),
+            PaneType::Perspective => perspective(c, p, wf, set, (first, end), scale),
+            PaneType::Curve => {}
+        }
     }
     // A column for each screen pixel across the plot.
     let w = inside(c.phys(r));
