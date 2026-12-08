@@ -1584,7 +1584,10 @@ fn main() -> io::Result<()> {
                     } else if let Some(plot) = app.plot_at(x, y) {
                         if let Plot::Pane(i) = plot {
                             app.activate(i);
-                            let again = app.clicked.is_some_and(|(at, p)| p == i && at.elapsed() <= Duration::from_millis(400));
+                            // With a pane's page open, the click shows this
+                            // pane's; else a second click soon after opens it.
+                            let followed = app.side.as_mut().is_some_and(|s| s.follow(i as u8 + 1));
+                            let again = !followed && app.clicked.is_some_and(|(at, p)| p == i && at.elapsed() <= Duration::from_millis(400));
                             app.clicked = (!again).then(|| (Instant::now(), i));
                             if again {
                                 if let Some(side) = &mut app.side {

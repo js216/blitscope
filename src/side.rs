@@ -83,6 +83,22 @@ impl Side {
         self.shown = true;
     }
 
+    /// Shows pane `n`'s page in place of another pane's, or the same page
+    /// under it, while one is open; whether one was.
+    pub fn follow(&mut self, n: u8) -> bool {
+        if !self.shown {
+            return false;
+        }
+        let all: Vec<&mut (String, u8)> = self.trail.iter_mut().chain(std::iter::once(&mut self.page)).collect();
+        let Some(at) = all.iter().position(|p| p.0 == "Pane") else { return false };
+        let old = all[at].1;
+        for p in all.into_iter().skip(at).filter(|p| p.1 == old) {
+            p.1 = n;
+        }
+        self.open = None;
+        true
+    }
+
     fn page(&self) -> Option<&Page> {
         self.pages.iter().find(|p| p.id == self.page.0)
     }
