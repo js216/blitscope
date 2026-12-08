@@ -5,6 +5,7 @@
 // Ethernet.
 
 mod font;
+mod rows;
 mod edit;
 mod side;
 mod view;
@@ -748,6 +749,8 @@ struct App {
     /// Each pane's waterfall, and what it shows, which starts it afresh
     /// when it changes.
     waterfalls: [view::Waterfall; 3],
+    /// The rows under way of each pane with a row time.
+    rows: [rows::Rows; 3],
     wf_keys: [String; 3],
     /// Where the last frame put each pane, its x axis and its markers.
     placed: Vec<view::Placed>,
@@ -1225,6 +1228,7 @@ impl App {
                         let key = format!("{:?} {} {} {} {} {}", p.kind, p.meas, p.display, p.part, p.unit, p.inputs);
                         if self.wf_keys[i] != key {
                             self.waterfalls[i].clear();
+                            self.rows[i] = Default::default();
                             self.wf_keys[i] = key;
                         }
                     }
@@ -1247,13 +1251,26 @@ impl App {
                             None => p.scale = *laid,
                         }
                     }
+                    // The spectrum shown, sent again to a client that joins
+                    // or enables the stream, is no new row.
+                    let again = self.spectrum.as_ref().is_some_and(|o| o.shown.settings == s.shown.settings && o.arrays == s.arrays);
                     self.spectrum = Some(s);
                     self.settled(false);
                     self.convert();
-                    if let Some(s) = &self.spectrum {
-                        for ((p, c), wf) in s.shown.panes.iter().zip(&self.curves).zip(&mut self.waterfalls) {
-                            if let (Ok(c), false) = (c, p.kind == PaneType::Curve) {
-                                wf.add(c, 0, sr835::convert::log_y(p));
+                    if let (Some(s), false) = (&self.spectrum, again) {
+                        let at = Instant::now();
+                        for (i, p) in s.shown.panes.iter().enumerate().filter(|(_, p)| p.kind != PaneType::Curve) {
+                            let log = sr835::convert::log_y(p);
+                            match (p.row_time > 0.0, &self.units, &self.curves[i]) {
+                                (true, Some(u), _) => {
+                                    for row in self.rows[i].take(s, p.row_time, at) {
+                                        if let Ok(c) = sr835::convert::curves(&row, p, u) {
+                                            self.waterfalls[i].add(&c, 0, log);
+                                        }
+                                    }
+                                }
+                                (false, _, Ok(c)) => self.waterfalls[i].add(c, 0, log),
+                                _ => {}
                             }
                         }
                     }
@@ -1493,6 +1510,7 @@ fn main() -> io::Result<()> {
         clicked: None,
         laid: [None; 3],
         waterfalls: Default::default(),
+        rows: Default::default(),
         wf_keys: Default::default(),
         placed: Vec::new(),
         moved: None,

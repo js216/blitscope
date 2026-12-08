@@ -53,6 +53,7 @@ pub struct Conversions {
 /// One of the analyzer's spectra, in FFT mode: its arrays as the analyzer
 /// computed them, and how the plot shows them (`convert` works out the
 /// values shown).
+#[derive(Clone, Debug)]
 pub struct Spectrum {
     /// Which arrays `arrays` holds (POWER_A, POWER_B, CROSS or TIME), and
     /// SEGMENTS and ZOOM.
@@ -126,6 +127,9 @@ pub struct Pane {
     /// `DISPlay:PANE<p>:WATerfall:STAMp`: the waterfall writes the age of
     /// its oldest row.
     pub stamp: bool,
+    /// `DISPlay:PANE<p>:WATerfall:ROWTime`, seconds: each row is the mean
+    /// of the spectra in that time; 0 for a row each spectrum.
+    pub row_time: f64,
     /// The pane's eight markers' settings.
     pub markers: [MarkerSet; 8],
     /// The marker offset point, x and y.
@@ -234,7 +238,7 @@ impl Words<'_> {
 
     fn pane(&mut self) -> Option<Pane> {
         let kind = [PaneType::Curve, PaneType::Waterfall, PaneType::Perspective].get(self.u32()? as usize).copied()?;
-        let [x_per_hz, lo, hi, size, top, bottom, w0, w1, w2, w3, w4, stamp] = <[f64; 12]>::try_from(self.f64s(12)?).ok()?;
+        let [x_per_hz, lo, hi, size, top, bottom, w0, w1, w2, w3, w4, stamp, row_time] = <[f64; 13]>::try_from(self.f64s(13)?).ok()?;
         let mut t = Vec::new();
         for _ in 0..10 {
             t.push(self.text()?);
@@ -250,7 +254,7 @@ impl Words<'_> {
         let (first, title, divisions) = (self.u32()? as usize, self.text()?, self.u32()?);
         let scale_text = [self.text()?, self.text()?, self.text()?];
         let scale = (top.is_finite() && bottom.is_finite()).then_some((bottom, top));
-        Some(Pane { kind, x_per_hz, x_shown: (lo, hi), size, scale, waterfall: [w0, w1, w2, w3, w4], stamp: stamp != 0.0, markers, offset, first, title, divisions, scale_text, meas, display, part, unit, y_unit, y_axis, x_axis, x_unit, message, inputs })
+        Some(Pane { kind, x_per_hz, x_shown: (lo, hi), size, scale, waterfall: [w0, w1, w2, w3, w4], stamp: stamp != 0.0, row_time, markers, offset, first, title, divisions, scale_text, meas, display, part, unit, y_unit, y_axis, x_axis, x_unit, message, inputs })
     }
 
     fn f64s(&mut self, n: usize) -> Option<Vec<f64>> {
