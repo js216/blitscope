@@ -135,6 +135,13 @@ pub struct Pane {
     pub first: usize,
     /// The pane's title as the plot writes it; empty for none.
     pub title: String,
+    /// The divisions down the pane's scale: 8 with
+    /// `DISPlay:PANE<p>:GRID 8`, else 10.
+    pub divisions: u32,
+    /// The pane's scale as the plot writes it after the title of a pane
+    /// not active: caption, level and step, such as `Ref`, `−80.0 dBV`
+    /// and `5 dB/div`; empty for a waterfall or 3-D pane.
+    pub scale_text: [String; 3],
     /// The tokens of DISPlay:PANE<p>:MEASure, :DISPlay, :SPECtrum:PART and
     /// :UNIT.
     pub meas: String,
@@ -240,9 +247,10 @@ impl Words<'_> {
             *m = MarkerSet { on: b & 1 != 0, track: b & 2 != 0, width: field(2, 2), source: field(4, 2), seek: field(6, 2), band: field(8, 2), relative: field(12, 4), frequency, x };
         }
         let offset = (self.f64()?, self.f64()?);
-        let (first, title) = (self.u32()? as usize, self.text()?);
+        let (first, title, divisions) = (self.u32()? as usize, self.text()?, self.u32()?);
+        let scale_text = [self.text()?, self.text()?, self.text()?];
         let scale = (top.is_finite() && bottom.is_finite()).then_some((bottom, top));
-        Some(Pane { kind, x_per_hz, x_shown: (lo, hi), size, scale, waterfall: [w0, w1, w2, w3, w4], stamp: stamp != 0.0, markers, offset, first, title, meas, display, part, unit, y_unit, y_axis, x_axis, x_unit, message, inputs })
+        Some(Pane { kind, x_per_hz, x_shown: (lo, hi), size, scale, waterfall: [w0, w1, w2, w3, w4], stamp: stamp != 0.0, markers, offset, first, title, divisions, scale_text, meas, display, part, unit, y_unit, y_axis, x_axis, x_unit, message, inputs })
     }
 
     fn f64s(&mut self, n: usize) -> Option<Vec<f64>> {

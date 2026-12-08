@@ -1097,9 +1097,6 @@ pub struct Analyzed<'a> {
     pub wf: &'a Waterfall,
 }
 
-/// The instrument's plot has ten divisions down.
-const Y_DIVS: f64 = 10.0;
-
 /// The panes' rectangles in `whole`, top down, 4 units apart, sharing its
 /// height in the ratio of their sizes.
 pub fn stack(whole: Rect, sizes: &[f64]) -> Vec<Rect> {
@@ -1194,7 +1191,7 @@ pub fn pane(c: &mut Canvas, r: Rect, view: &mut View, an: &Analyzed) -> Placed {
             perspective(c, r, wf, &set, (first, end), scale);
             return placed;
         }
-        PaneType::Curve => c.grid(r, 10, Y_DIVS as i32),
+        PaneType::Curve => c.grid(r, 10, pane.divisions as i32),
     }
     // A column for each screen pixel across the plot.
     let w = inside(c.phys(r));

@@ -1321,9 +1321,23 @@ impl App {
                         let an = Analyzed { s, pane, curves, readings: &marks, wf: &self.waterfalls[i] };
                         self.placed.push(view::pane(c, r, &mut self.views[i], &an));
                         self.drawn.push(Plot::Pane(i));
-                        // The pane's title, dim on a pane not active.
+                        // The pane's title, dim on a pane not active, and
+                        // after it such a pane's scale, the active one's
+                        // being above the plot.
                         let lit = i == s.shown.active || s.shown.panes.len() == 1;
-                        c.text(r.x + 60, r.y + 6, 2, &pane.title, if lit { view::TEXT } else { view::DIM });
+                        let colour = if lit { view::TEXT } else { view::DIM };
+                        let mut x = r.x + 60;
+                        let mut put = |c: &mut Canvas, gap: i32, t: &str, colour: u32| {
+                            c.text(x + gap, r.y + 6, 2, t, colour);
+                            x += gap + 12 * t.chars().count() as i32;
+                        };
+                        put(c, 0, &pane.title, colour);
+                        if !lit {
+                            let [cap, level, step] = &pane.scale_text;
+                            put(c, 14, cap, CAPTION);
+                            put(c, 4, level, colour);
+                            put(c, 10, step, colour);
+                        }
                     }
                     if let Some(&view::Placed { r, .. }) = self.placed.get(s.shown.active).filter(|_| s.shown.panes.len() > 1) {
                         for edge in [Rect { h: 2, ..r }, Rect { y: r.y + r.h - 2, h: 2, ..r }, Rect { w: 2, ..r }, Rect { x: r.x + r.w - 2, w: 2, ..r }] {
