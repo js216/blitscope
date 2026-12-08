@@ -1279,7 +1279,9 @@ pub fn reading(m: &Reading, relative: u8, unit: &str, x_unit: &str, per: f64) ->
     match m.difference {
         Some((dx, dv)) => {
             let against = if relative == 9 { "O".to_string() } else { relative.to_string() };
-            // Off the frequencies shown, either has no value.
+            // Off the frequencies shown, either has no value.  Two levels
+            // in a dB unit differ by plain dB.
+            let unit = if unit.starts_with("dB") { "dB" } else { unit };
             let val = if dv.is_finite() { format!("{} {unit}", three(dv)) } else { "—".into() };
             (format!("{}−{against}:  {}", m.n, eng4(dx * per, x_unit)), val)
         }

@@ -1153,14 +1153,18 @@ impl App {
     /// carry: what came before the instrument switched.
     fn data(&mut self, d: Vec<Data>) {
         let now = Some(Instant::now());
-        let fills = self.source.map_or([true; 4], panes);
         for d in d {
             let pane = match &d {
                 Data::Chunk(k) => k.demod as usize - 1,
                 Data::Conversions(_) => 2,
                 Data::Spectrum(_) | Data::Waiting(_) => 3,
             };
-            if !fills[pane] {
+            // Joined a stream that another program started: its records
+            // say what it streams.
+            if self.source.is_none() {
+                self.source = Some(match pane { 0 | 1 => "BOTH", 2 => "ADC", _ => "SPECTRA" });
+            }
+            if !self.source.map_or([true; 4], panes)[pane] {
                 continue;
             }
             match d {
