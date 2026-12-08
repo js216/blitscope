@@ -18,8 +18,8 @@ pub const WHITE: u32 = 0xFF_FF_FF;
 pub const DIM: u32 = 0xAA_AA_AA;
 pub const CAPTION: u32 = 0x96_96_96;
 pub const YELLOW: u32 = 0xDC_C8_00;
-/// The bar along the active pane's left edge.
-pub const ACTIVE: u32 = 0xF0_BE_3C;
+/// The border around the active pane.
+pub const ACTIVE: u32 = 0x96_96_96;
 pub const GRID: u32 = 0x37_37_37;
 pub const BAD: u32 = 0xF8_51_49;
 pub const MARK: u32 = 0xD2_99_22;

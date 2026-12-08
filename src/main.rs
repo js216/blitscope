@@ -1320,8 +1320,10 @@ impl App {
                         self.placed.push(view::pane(c, r, &mut self.views[i], &an));
                         self.drawn.push(Plot::Pane(i));
                     }
-                    if let Some(a) = self.placed.get(s.shown.active).filter(|_| s.shown.panes.len() > 1) {
-                        c.fill(Rect { w: 3, ..a.r }, view::ACTIVE);
+                    if let Some(&view::Placed { r, .. }) = self.placed.get(s.shown.active).filter(|_| s.shown.panes.len() > 1) {
+                        for edge in [Rect { h: 2, ..r }, Rect { y: r.y + r.h - 2, h: 2, ..r }, Rect { w: 2, ..r }, Rect { x: r.x + r.w - 2, w: 2, ..r }] {
+                            c.fill(edge, view::ACTIVE);
+                        }
                     }
                 }
                 None => c.grid(p, 10, 10),
