@@ -968,14 +968,6 @@ fn rows(c: &mut Canvas, r: Rect, wf: &Waterfall, set: &WfSet, (first, end): (f64
             }
         }
     }
-    let newest = wf.rows.front().map(|r| r.0);
-    let every = (depth / 8).max(1);
-    for k in (0..depth).step_by(every as usize) {
-        if let (Some(row), Some(n)) = (wf.rows.get(k as usize), newest) {
-            let y = r.y + 1 + k * (r.h - 2) / depth;
-            c.text(r.x + 4, y + 2, 1, &format!("-{:.1} s", (n - row.0).as_secs_f64()), DIM);
-        }
-    }
 }
 
 /// The last spectra in perspective, each a line colored by its level: the
