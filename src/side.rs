@@ -9,6 +9,7 @@ use crate::edit::Edit;
 use crate::view::{Canvas, DIM, Rect, TEXT, eng};
 use crate::x11::Key;
 use sr835::menu::{Kind, Page, Tile};
+use sr835::stream::PaneType;
 use std::collections::HashMap;
 
 const TILE: u32 = 0x22_22_22;
@@ -33,6 +34,8 @@ pub struct Side {
     open: Option<Open>,
     /// Where the last frame put each thing a click acts on.
     hits: Vec<(Rect, Hit)>,
+    /// The panes the plot shows, as the panel's pages follow them.
+    pub panes: Vec<PaneType>,
 }
 
 #[derive(Clone, Copy)]
@@ -67,7 +70,7 @@ fn number(a: &str, unit: &str) -> String {
 impl Side {
     pub fn new(pages: Vec<Page>) -> Side {
         let first = pages.first().map_or(String::new(), |p| p.id.clone());
-        Side { pages, shown: true, page: (first, 1), trail: Vec::new(), values: HashMap::new(), open: None, hits: Vec::new() }
+        Side { pages, shown: true, page: (first, 1), trail: Vec::new(), values: HashMap::new(), open: None, hits: Vec::new(), panes: Vec::new() }
     }
 
     /// Shows page `id` for pane or marker `n`, one step down from the
@@ -86,8 +89,10 @@ impl Side {
 
     /// The page's tiles shown for the measurement `meas`.
     fn tiles(&self, meas: &str) -> Vec<&Tile> {
+        // As on the panel, the pages of panes not shown are not offered.
         let shown = |t: &&Tile| match t {
             Tile::Setting { meas: m, .. } => m.is_empty() || m.iter().any(|m| m == meas),
+            Tile::Link { target, marker: Some(m), .. } if target == "Pane" => usize::from(*m) <= self.panes.len(),
             _ => true,
         };
         self.page().map_or(Vec::new(), |p| p.tiles.iter().filter(shown).collect())
@@ -212,14 +217,25 @@ impl Side {
                 match t {
                     Tile::Link { target, marker, .. } => {
                         self.trail.push(self.page.clone());
-                        self.page = (target, marker.unwrap_or(n));
+                        self.page = (target.clone(), marker.unwrap_or(n));
+                        // A pane's page acts on the active pane, which the
+                        // panel makes the pane opened.
+                        if target == "Pane" {
+                            return Some(format!("DISPlay:ACTive {}", self.page.1));
+                        }
                     }
                     Tile::Action { line, .. } => return Some(numbered(&line, n)),
                     Tile::Settings => {}
                     Tile::Setting { header, kind, title, .. } => {
+                        // A waterfall or a 3-D view shows one input, as the
+                        // panel offers it.
+                        let one = header == "DISPlay:PANE#:INPut" && self.panes.get(usize::from(n) - 1).is_some_and(|&k| k != PaneType::Curve);
                         let header = numbered(&header, n);
                         match kind {
-                            Kind::Choice(choices) => self.open = Some(Open::Choice { header, choices }),
+                            Kind::Choice(mut choices) => {
+                                choices.retain(|(t, _)| !(one && t == "AB"));
+                                self.open = Some(Open::Choice { header, choices });
+                            }
                             Kind::Switch => {
                                 let on = self.values.get(&header).is_some_and(|v| v.trim() == "1");
                                 let line = format!("{header} {}", if on { "OFF" } else { "ON" });

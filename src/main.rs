@@ -1282,7 +1282,10 @@ impl App {
         let p = self.lines(c, p, menu.map_or(0, |m| m.w + 8));
         if let Some(r) = side {
             let meas = self.meas();
-            self.side.as_mut().expect("split found it").draw(c, r, &meas);
+            let panes = self.spectrum.as_ref().map_or(Vec::new(), |s| s.shown.panes.iter().map(|p| p.kind).collect());
+            let side = self.side.as_mut().expect("split found it");
+            side.panes = panes;
+            side.draw(c, r, &meas);
         }
         // The panel's menu button: three bars.
         if let Some(b) = menu {
