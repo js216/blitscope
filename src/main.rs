@@ -716,6 +716,9 @@ struct App {
     /// FFT mode's sidebar, and the headers it last asked to be watched.
     side: Option<side::Side>,
     watched: Vec<String>,
+    /// When a pane was last clicked, and which: a second click on it soon
+    /// after opens its page in the sidebar.
+    clicked: Option<(Instant, usize)>,
     /// Each pane's scale as the instrument last laid it out.
     laid: [Option<(f64, f64)>; 3],
     /// Each pane's waterfall, and what it shows, which starts it afresh
@@ -1433,6 +1436,7 @@ fn main() -> io::Result<()> {
         stopped: None,
         rejoining: None,
         choosing: Vec::new(),
+        clicked: None,
         laid: [None; 3],
         waterfalls: Default::default(),
         wf_keys: Default::default(),
@@ -1577,6 +1581,13 @@ fn main() -> io::Result<()> {
                     } else if let Some(plot) = app.plot_at(x, y) {
                         if let Plot::Pane(i) = plot {
                             app.activate(i);
+                            let again = app.clicked.is_some_and(|(at, p)| p == i && at.elapsed() <= Duration::from_millis(400));
+                            app.clicked = (!again).then(|| (Instant::now(), i));
+                            if again {
+                                if let Some(side) = &mut app.side {
+                                    side.show("Pane", i as u8 + 1);
+                                }
+                            }
                         }
                         let z = zoom(d.w, d.h);
                         app.drag = Some(Drag { plot, last: (x * z, y * z), moved: (0, 0), across: None });

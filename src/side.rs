@@ -70,6 +70,16 @@ impl Side {
         Side { pages, shown: true, page: (first, 1), trail: Vec::new(), values: HashMap::new(), open: None, hits: Vec::new() }
     }
 
+    /// Shows page `id` for pane or marker `n`, one step down from the
+    /// first page, as a double tap on a pane opens its page.
+    pub fn show(&mut self, id: &str, n: u8) {
+        let first = self.pages.first().map_or(String::new(), |p| p.id.clone());
+        self.trail = vec![(first, 1)];
+        self.page = (id.to_string(), n);
+        self.open = None;
+        self.shown = true;
+    }
+
     fn page(&self) -> Option<&Page> {
         self.pages.iter().find(|p| p.id == self.page.0)
     }
