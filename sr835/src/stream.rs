@@ -171,7 +171,7 @@ pub struct MarkerSet {
     pub track: bool,
     /// `WIDTh`: 0 NORMAL, 1 SPOT, 2 WIDE.
     pub width: u8,
-    /// `SOURce`: 0 FIRST, 1 SECOND, 2 BOTH.
+    /// `SOURce`: 0 A, 1 B, 2 BOTH.
     pub source: u8,
     /// `SEEK`, of a wide marker: 0 MAXIMUM, 1 MINIMUM, 2 MEAN.
     pub seek: u8,
