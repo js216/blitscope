@@ -377,6 +377,13 @@ impl View {
         self.y = None;
     }
 
+    /// Shows values `lo` to `hi` as a quarter of the height, about their
+    /// middle.
+    pub fn quarter(&mut self, lo: f32, hi: f32) {
+        let (mid, span) = ((lo + hi) / 2.0, (hi - lo).max(f32::EPSILON * hi.abs().max(1.0)));
+        self.y = Some((mid - 2.0 * span, mid + 2.0 * span));
+    }
+
     /// Back to the plot's own ranges.
     pub fn reset(&mut self) {
         (self.x, self.y) = (None, None);
@@ -444,6 +451,9 @@ pub struct Trace {
     unit: &'static str,
     names: [&'static str; 2],
     xy: bool,
+    /// The next chart with values sets the y range to show them as a
+    /// quarter of its height.
+    quarter: bool,
 }
 
 impl Trace {
@@ -467,6 +477,7 @@ impl Trace {
             unit: "V",
             names: ["X", "Y"],
             xy: true,
+            quarter: false,
         }
     }
 
@@ -524,23 +535,20 @@ impl Trace {
 
     pub fn add(&mut self, k: &Chunk) {
         self.lost += k.lost as u64;
-        let mut at = match self.next {
-            // An index behind the last means the stream started again.
-            Some((n, at)) if k.index.wrapping_sub(n) < 1 << 31 => at + k.index.wrapping_sub(n) as u64,
-            Some(_) => {
-                let (lost, rate) = (self.lost, self.rate);
-                self.rate(rate);
-                self.lost = lost;
-                0
-            }
-            None => 0,
+        // An index behind the last means the stream started again, counting
+        // from 0, as it does when it is turned on again: the chart goes on
+        // from where it was, with a break.
+        let (mut at, restart) = match self.next {
+            Some((n, at)) if k.index.wrapping_sub(n) < 1 << 31 => (at + k.index.wrapping_sub(n) as u64, k.restart),
+            Some((_, at)) => (at, true),
+            None => (0, k.restart),
         };
         for (i, &[x, y]) in k.records.iter().enumerate() {
             let start = at / self.per_bin * self.per_bin;
-            if self.open.is_some_and(|(s, _)| s != start) || (k.restart && i == 0) {
+            if self.open.is_some_and(|(s, _)| s != start) || (restart && i == 0) {
                 self.bins.extend(self.open.take());
             }
-            let (_, b) = self.open.get_or_insert((start, Bin { lo: [x, y], hi: [x, y], restart: k.restart && i == 0, n: self.per_bin }));
+            let (_, b) = self.open.get_or_insert((start, Bin { lo: [x, y], hi: [x, y], restart: restart && i == 0, n: self.per_bin }));
             b.lo = [b.lo[0].min(x), b.lo[1].min(y)];
             b.hi = [b.hi[0].max(x), b.hi[1].max(y)];
             if at % self.every == 0 {
@@ -619,6 +627,10 @@ impl Trace {
         }
         let lo = lows.iter().flatten().filter(|v| v.is_finite()).fold(f32::INFINITY, |a, &v| a.min(v));
         let hi = highs.iter().flatten().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, |a, &v| a.max(v));
+        if self.quarter && lo <= hi {
+            self.view.quarter(lo, hi);
+            self.quarter = false;
+        }
         let steady = self.steady(lo, hi);
         let scale = self.view.y(steady);
         let area = c.phys(chart);
@@ -695,12 +707,14 @@ pub struct Scope {
     bins: VecDeque<[[i16; 2]; 2]>,
     filling: (usize, [[i16; 2]; 2]),
     pub lost: u64,
-    pub view: View,
+    view: View,
     /// Which of TIME_DIV the time base is.
     div: usize,
     /// The conversions as a strip chart, for the time bases from ROLL on,
     /// where an oscilloscope stops triggering and rolls.
     roll: Trace,
+    /// As a trace's: the next screen with conversions sets the y range.
+    quarter: bool,
 }
 
 /// The first of TIME_DIV the scope rolls at, 100 ms/div.
@@ -744,7 +758,19 @@ impl Scope {
         let filling = (0, [[i16::MAX; 2], [i16::MIN; 2]]);
         let mut roll = Trace::adc();
         roll.rate(ADC_RATE);
-        Scope { raw: VecDeque::new(), bins: VecDeque::new(), filling, lost: 0, view: View::default(), div: 6, roll }
+        Scope { raw: VecDeque::new(), bins: VecDeque::new(), filling, lost: 0, view: View::default(), div: 6, roll, quarter: true }
+    }
+
+    /// The view on the screen: the strip chart's while it rolls.
+    pub fn view(&mut self) -> &mut View {
+        if self.div >= ROLL { &mut self.roll.view } else { &mut self.view }
+    }
+
+    /// Sets the y range once, when the screen next has conversions, to
+    /// show them as a quarter of its height.
+    pub fn fit(&mut self) {
+        self.quarter = true;
+        self.roll.quarter = true;
     }
 
     pub fn add(&mut self, k: &Conversions) {
@@ -804,9 +830,7 @@ impl Scope {
         }
         c.frame(r);
         let cols = inside(c.phys(r));
-        let scale = self.view.y((-32768.0, 32767.0));
         let area = c.phys(r);
-        self.view.drawn(r, area);
         // The x axis counts conversions from the trigger.
         let width = TIME_DIV[self.div] * DIVS * ADC_RATE;
         let (x0, x1) = self.view.x((-width / 2.0, width / 2.0), (-width, width));
@@ -814,6 +838,14 @@ impl Scope {
             true => shown(self.raw.len(), |i| [self.raw[i]; 2], x0, x1),
             false => shown(self.bins.len(), |i| self.bins[i], x0 / BIN as f64, x1 / BIN as f64),
         };
+        if let Some([a_lo, a_hi, b_lo, b_hi]) = shown.as_ref().filter(|_| self.quarter) {
+            let lo = a_lo.iter().chain(b_lo).fold(f32::INFINITY, |a, &v| a.min(v));
+            let hi = a_hi.iter().chain(b_hi).fold(f32::NEG_INFINITY, |a, &v| a.max(v));
+            self.view.quarter(lo, hi);
+            self.quarter = false;
+        }
+        let scale = self.view.y((-32768.0, 32767.0));
+        self.view.drawn(r, area);
         if let Some([a_lo, a_hi, b_lo, b_hi]) = &shown {
             columns(c, r, scale, &[(a_lo, a_hi, TRACES[0]), (b_lo, b_hi, TRACES[1])]);
         }

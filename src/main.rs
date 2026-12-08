@@ -671,6 +671,10 @@ struct App {
     fresh: bool,
     source: Option<&'static str>,
     rates: [f64; 2],
+    /// The rates the charts were laid out for, which only a stream at
+    /// other rates starts again: not one turned off a moment, as a change
+    /// of link does.
+    charted: [f64; 2],
     rate_n: i32,
     traces: [Trace; 2],
     heard: [Option<Instant>; 2],
@@ -1124,7 +1128,7 @@ impl App {
     fn view(&mut self, p: Plot) -> &mut View {
         match p {
             Plot::Demod(i) => &mut self.traces[i].view,
-            Plot::Scope => &mut self.scope.view,
+            Plot::Scope => self.scope.view(),
             Plot::Pane(i) => &mut self.views[i],
         }
     }
@@ -1136,6 +1140,10 @@ impl App {
             return;
         }
         let [a, b, adc, spectra] = panes(source);
+        if adc {
+            self.scope.view().reset();
+            self.scope.fit();
+        }
         let forget = |t: &mut Option<Instant>, keep: bool| *t = t.filter(|_| keep);
         forget(&mut self.heard[0], a);
         forget(&mut self.heard[1], b);
@@ -1329,12 +1337,12 @@ impl App {
                 None => c.grid(p, 10, 10),
             }
             view::waiting(c, p, &self.waiting);
-            // An error, in a line at the plot's bottom.
-            if !self.status.1 && !self.status.0.is_empty() {
-                let r = Rect { x: p.x + 1, y: p.y + p.h - 26, w: p.w - 2, h: 25 };
-                c.fill(r, BACK);
-                c.text(r.x + 8, r.y + 5, 2, &self.status.0, BAD);
-            }
+        }
+        // An error, in a line at the plot's bottom.
+        if !self.status.1 && !self.status.0.is_empty() {
+            let r = Rect { x: p.x + 1, y: p.y + p.h - 26, w: p.w - 2, h: 25 };
+            c.fill(r, BACK);
+            c.text(r.x + 8, r.y + 5, 2, &self.status.0, BAD);
         }
         // The SR835s on USB to pick from, under the USB button.
         for (i, serial) in self.choosing.iter().enumerate() {
@@ -1416,6 +1424,7 @@ fn main() -> io::Result<()> {
         fresh: false,
         source: None,
         rates: [0.0; 2],
+        charted: [0.0; 2],
         rate_n: -1,
         traces: [Trace::new(), Trace::new()],
         heard: [None; 2],
@@ -1524,6 +1533,9 @@ fn main() -> io::Result<()> {
                     let plot = app.plot_at(x as i32 / z, y as i32 / z);
                     if let Some(v) = app.view_at(x as i32 / z, y as i32 / z) {
                         v.reset();
+                    }
+                    if plot == Some(Plot::Scope) {
+                        app.scope.fit();
                     }
                     // On a pane, the instrument scales it itself.
                     if let Some(Plot::Pane(i)) = plot {
@@ -1697,10 +1709,11 @@ fn main() -> io::Result<()> {
             }
             Msg::Rate(r, n) => {
                 // A stream turned off keeps its records on the screen.
-                if r != app.rates && r.iter().any(|&r| r > 0.0) {
+                if r != app.charted && r.iter().any(|&r| r > 0.0) {
                     for (t, &r) in app.traces.iter_mut().zip(&r) {
                         t.rate(r);
                     }
+                    app.charted = r;
                 }
                 (app.rates, app.rate_n) = (r, n);
             }
