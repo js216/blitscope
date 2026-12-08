@@ -87,11 +87,15 @@ impl Side {
         self.values.get(&self.numbered(&c.header)).is_some_and(|a| c.holds(a))
     }
 
-    /// Shows page `id` for pane or marker `n`, one step down from the
-    /// first page, as a double tap on a pane opens its page.
+    /// Shows page `id` for pane or marker `n`, as a double tap on a pane
+    /// opens its page: Back leads to the page with the link to it, then to
+    /// the first page.
     pub fn show(&mut self, id: &str, n: u8) {
         let first = self.pages.first().map_or(String::new(), |p| p.id.clone());
-        self.trail = vec![(first, 1)];
+        let links = |p: &&Page| p.tiles.iter().any(|(t, _)| matches!(t, Tile::Link { target, number, .. } if target == id && number.is_none_or(|k| k == n)));
+        let parent = self.pages.iter().find(links).map(|p| p.id.clone());
+        self.trail = vec![(first.clone(), 1)];
+        self.trail.extend(parent.filter(|p| *p != first).map(|p| (p, 1)));
         self.page = (id.to_string(), n);
         self.open = None;
         self.shown = true;

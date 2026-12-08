@@ -744,6 +744,9 @@ struct App {
     /// When a pane was last clicked, and which: a second click on it soon
     /// after opens its page in the sidebar.
     clicked: Option<(Instant, usize)>,
+    /// When a marker was last pressed, and which, pane and number: a
+    /// second press on it soon after opens its page.
+    marker_clicked: Option<(Instant, usize, usize)>,
     /// Each pane's scale as the instrument last laid it out.
     laid: [Option<(f64, f64)>; 3],
     /// Each pane's waterfall, and what it shows, which starts it afresh
@@ -1261,7 +1264,7 @@ impl App {
                         let at = Instant::now();
                         for (i, p) in s.shown.panes.iter().enumerate().filter(|(_, p)| p.kind != PaneType::Curve) {
                             let log = sr835::convert::log_y(p);
-                            match (p.row_time > 0.0, &self.units, &self.curves[i]) {
+                            match (p.row_time > 0.0, &self.units, self.curves.get(i)) {
                                 (true, Some(u), _) => {
                                     for row in self.rows[i].take(s, p.row_time, at) {
                                         if let Ok(c) = sr835::convert::curves(&row, p, u) {
@@ -1269,7 +1272,7 @@ impl App {
                                         }
                                     }
                                 }
-                                (false, _, Ok(c)) => self.waterfalls[i].add(c, 0, log),
+                                (false, _, Some(Ok(c))) => self.waterfalls[i].add(c, 0, log),
                                 _ => {}
                             }
                         }
@@ -1508,6 +1511,7 @@ fn main() -> io::Result<()> {
         rejoining: None,
         choosing: Vec::new(),
         clicked: None,
+        marker_clicked: None,
         laid: [None; 3],
         waterfalls: Default::default(),
         rows: Default::default(),
@@ -1652,6 +1656,13 @@ fn main() -> io::Result<()> {
                         let at = app.marks.get(i).and_then(|m| m.iter().find(|m| m.n == n)).map_or(0.0, |m| m.at);
                         app.moved = Some((i, n, at, None, false));
                         app.activate(i);
+                        let again = app.marker_clicked.is_some_and(|(at, p, m)| (p, m) == (i, n) && at.elapsed() <= Duration::from_millis(400));
+                        app.marker_clicked = (!again).then(|| (Instant::now(), i, n));
+                        if again {
+                            if let Some(side) = &mut app.side {
+                                side.show("Mk", n as u8);
+                            }
+                        }
                     } else if let Some(plot) = app.plot_at(x, y) {
                         if let Plot::Pane(i) = plot {
                             app.activate(i);
