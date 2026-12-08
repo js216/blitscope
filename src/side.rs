@@ -63,6 +63,14 @@ fn number(a: &str, unit: &str) -> String {
 }
 
 impl Side {
+    /// The range of the number setting `header` takes.
+    pub fn range(&self, header: &str) -> Option<(f64, f64)> {
+        self.pages.iter().flat_map(|p| &p.tiles).find_map(|(t, _)| match t {
+            Tile::Setting { header: h, kind: Kind::Number { lo, hi, .. }, .. } if h == header => Some((*lo, *hi)),
+            _ => None,
+        })
+    }
+
     pub fn new(pages: Vec<Page>) -> Side {
         let first = pages.first().map_or(String::new(), |p| p.id.clone());
         Side { pages, shown: true, page: (first, 1), trail: Vec::new(), values: HashMap::new(), open: None, hits: Vec::new(), active: 1 }

@@ -75,6 +75,11 @@ enum Cmd {
     /// A setting, such as a marker's frequency; {header} in it stands for
     /// that header's answer.
     Set(String),
+    /// A dB scale for pane `p` from a drag or the wheel, its top and
+    /// bottom, kept as the panel keeps a gesture within the settings'
+    /// ranges: its divisions, and the ranges of its reference level and
+    /// of its dB a division.
+    Scale { p: usize, top: f64, bottom: f64, divs: f64, reference: (f64, f64), per_div: (f64, f64) },
     /// The headers whose values the sidebar shows.
     Watch(Vec<String>),
     /// Reads the analyzer again: the spectra come from other settings.
@@ -82,6 +87,8 @@ enum Cmd {
 }
 
 enum Msg {
+    /// The instrument took a command: an earlier refusal no longer holds.
+    Accepted,
     X(Vec<u8>),
     XGone(io::Error),
     Status(String, bool),
@@ -176,8 +183,9 @@ impl Control {
             self.dev().send(c)?;
         }
         let errors = self.errors()?;
-        if !errors.is_empty() {
-            self.say(format!("{}: {}", cmds.join("; "), errors.join(" ")), false);
+        match errors.is_empty() {
+            true => _ = self.out.send(Msg::Accepted),
+            false => self.say(format!("{}: {}", cmds.join("; "), errors.join(" ")), false),
         }
         self.rates()?;
         Ok(errors.is_empty())
@@ -337,6 +345,18 @@ impl Control {
                     c = format!("{a}{}{b}", self.dev().query(&format!("{h}?"))?);
                 }
                 self.set(&[c])?;
+            }
+            Cmd::Scale { p, top, bottom, divs, reference, per_div } => {
+                // The reference line's divisions down from the top.
+                let below = match self.dev().query(&format!("DISPlay:PANE{p}:REFLevel:POSition?"))?.trim() {
+                    "TOP" => 0.0,
+                    "CENTER" => divs / 2.0,
+                    _ => divs,
+                };
+                let div = ((top - bottom) / divs).clamp(per_div.0, per_div.1);
+                let level = (top - below * div).clamp(reference.0, reference.1);
+                let top = level + below * div;
+                self.set(&[format!("DISPlay:PANE{p}:SCALe:RANGe {top:.6e},{:.6e}", top - divs * div)])?;
             }
             Cmd::Watch(h) => self.watch = h,
             Cmd::Stop => {
@@ -891,7 +911,12 @@ impl App {
         let v = |y: f32| if log { 10f64.powf(y as f64) } else { y as f64 };
         let (bottom, top) = (v(lo), v(hi));
         let before = p.scale;
-        self.send(Cmd::Set(format!("DISPlay:PANE{0}:SCALe:TOP {top:.6e};:DISPlay:PANE{0}:SCALe:BOTTom {bottom:.6e}", i + 1)));
+        let range = |h: &str| self.side.as_ref().and_then(|s| s.range(h));
+        let ranges = (range("DISPlay:PANE#:REFLevel"), range("DISPlay:PANE#:SCALe"));
+        self.send(match (p.y_unit.starts_with("dB"), ranges) {
+            (true, (Some(reference), Some(per_div))) => Cmd::Scale { p: i + 1, top, bottom, divs: p.divisions as f64, reference, per_div },
+            _ => Cmd::Set(format!("DISPlay:PANE{0}:SCALe:TOP {top:.6e};:DISPlay:PANE{0}:SCALe:BOTTom {bottom:.6e}", i + 1)),
+        });
         self.scaling = Some((self.sent, i, (lo, hi), before, false));
     }
 
@@ -1712,6 +1737,8 @@ fn main() -> io::Result<()> {
                 }
             }
             Msg::Menu(m) => app.side = m.map(side::Side::new),
+            Msg::Accepted if !app.status.1 => app.status = (String::new(), true),
+            Msg::Accepted => {}
             Msg::Values(v) => {
                 if let Some(s) = &mut app.side {
                     s.answered(v);
