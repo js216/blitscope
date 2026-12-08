@@ -1229,7 +1229,9 @@ pub fn reading(m: &Reading, relative: u8, unit: &str, x_unit: &str, per: f64) ->
     match m.difference {
         Some((dx, dv)) => {
             let against = if relative == 9 { "O".to_string() } else { relative.to_string() };
-            (format!("{}−{against}:  {}", m.n, eng4(dx * per, x_unit)), format!("{} {unit}", three(dv)))
+            // Off the frequencies shown, either has no value.
+            let val = if dv.is_finite() { format!("{} {unit}", three(dv)) } else { "—".into() };
+            (format!("{}−{against}:  {}", m.n, eng4(dx * per, x_unit)), val)
         }
         None => {
             let v: Vec<String> = m.values.iter().filter(|v| v.is_finite()).map(|&v| three(v)).collect();
