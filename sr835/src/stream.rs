@@ -87,26 +87,47 @@ pub struct Spectrum {
 /// averaging, and the panes, the upper one first.
 #[derive(Clone, Debug)]
 pub struct Shown {
-    /// Steps when the analysis starts afresh or the values read otherwise.
+    /// Steps when the analysis starts afresh or the values read otherwise;
+    /// markers, sizes and scales do not step it.
     pub settings: u32,
     /// `ANALyzer:AVERage:COUNt` and `ANALyzer:AVERage:TYPE`'s token.
     pub averages_set: u32,
     pub average_type: String,
-    /// ANALyzer:WATerfall:SOURce's input, A or B; empty when the active
-    /// trace's measurement reads both inputs.
-    pub waterfall: String,
+    /// The active pane, from 0 (`DISPlay:ACTive` less 1).
+    pub active: usize,
     pub panes: Vec<Pane>,
+}
+
+/// What a pane draws (`DISPlay:PANE<n>:TYPE`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PaneType {
+    Curve,
+    Waterfall,
+    Perspective,
 }
 
 /// One of the plot's panes: what it shows and how.
 #[derive(Clone, Debug)]
 pub struct Pane {
-    /// LOWER, TRACE_2.
-    pub flags: u32,
+    pub kind: PaneType,
     /// The x unit for each Hz: 1 for Hz, 60 for CPM.
     pub x_per_hz: f64,
     /// The lowest and the highest frequency the plot shows, Hz.
     pub x_shown: (f64, f64),
+    /// `DISPlay:PANE<n>:SIZE`: the panes share the plot's height in the
+    /// ratio of their sizes.
+    pub size: f64,
+    /// The bottom and top of the pane's scale in its y unit, as the plot
+    /// last laid it out; none before it has, for the settings in force.
+    pub scale: Option<(f64, f64)>,
+    /// The waterfall's settings, the same in every pane:
+    /// `ANALyzer:WATerfall:DEPTh`, `:ZRANge`, `:SKEW`, `:HEIGht` and
+    /// `:BASeline`.
+    pub waterfall: [f64; 5],
+    /// The pane's eight markers' settings.
+    pub markers: [MarkerSet; 8],
+    /// The marker offset point, x and y.
+    pub offset: (f64, f64),
     /// The tokens of ANALyzer:MEASure, :DISPlay, :SPECtrum:PART and :UNIT.
     pub meas: String,
     pub display: String,
@@ -126,9 +147,28 @@ pub struct Pane {
     pub inputs: String,
 }
 
-pub const LOWER: u32 = 1;
-/// The pane belongs to trace 2.
-pub const TRACE_2: u32 = 2;
+/// A marker's settings (`ANALyzer:MARKer<n>:*`); not its reading, which
+/// `convert::reading` works out from the arrays.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MarkerSet {
+    pub on: bool,
+    /// On the peak shown, wherever it is set.
+    pub track: bool,
+    /// `WIDTh`: 0 NORMAL, 1 SPOT, 2 WIDE.
+    pub width: u8,
+    /// `SOURce`: 0 FIRST, 1 SECOND, 2 BOTH.
+    pub source: u8,
+    /// `SEEK`, of a wide marker: 0 MAXIMUM, 1 MINIMUM, 2 MEAN.
+    pub seek: u8,
+    /// `BAND`, a wide marker's width: 0 to 3 for 0.5, 1, 2 and 5 divisions.
+    pub band: u8,
+    /// `RELative`: 0 off, 1 to 8 that marker, 9 the offset point.
+    pub relative: u8,
+    /// `FREQuency` in Hz, where it stands over frequencies; `X` in
+    /// seconds, on a time record or a correlation.
+    pub frequency: f64,
+    pub x: f64,
+}
 
 /// The format of the spectrum and the state records this parser reads,
 /// version 0.1.
@@ -178,13 +218,22 @@ impl Words<'_> {
     }
 
     fn pane(&mut self) -> Option<Pane> {
-        let (flags, x_per_hz, lo, hi) = (self.u32()?, self.f64()?, self.f64()?, self.f64()?);
+        let kind = [PaneType::Curve, PaneType::Waterfall, PaneType::Perspective].get(self.u32()? as usize).copied()?;
+        let [x_per_hz, lo, hi, size, top, bottom, w0, w1, w2, w3, w4] = <[f64; 11]>::try_from(self.f64s(11)?).ok()?;
         let mut t = Vec::new();
         for _ in 0..10 {
             t.push(self.text()?);
         }
         let [meas, display, part, unit, y_unit, y_axis, x_axis, x_unit, message, inputs] = <[String; 10]>::try_from(t).ok()?;
-        Some(Pane { flags, x_per_hz, x_shown: (lo, hi), meas, display, part, unit, y_unit, y_axis, x_axis, x_unit, message, inputs })
+        let mut markers = [MarkerSet::default(); 8];
+        for m in &mut markers {
+            let (b, frequency, x) = (self.u32()?, self.f64()?, self.f64()?);
+            let field = |shift: u32, bits: u32| (b >> shift & ((1 << bits) - 1)) as u8;
+            *m = MarkerSet { on: b & 1 != 0, track: b & 2 != 0, width: field(2, 2), source: field(4, 2), seek: field(6, 2), band: field(8, 2), relative: field(12, 4), frequency, x };
+        }
+        let offset = (self.f64()?, self.f64()?);
+        let scale = (top.is_finite() && bottom.is_finite()).then_some((bottom, top));
+        Some(Pane { kind, x_per_hz, x_shown: (lo, hi), size, scale, waterfall: [w0, w1, w2, w3, w4], markers, offset, meas, display, part, unit, y_unit, y_axis, x_axis, x_unit, message, inputs })
     }
 
     fn f64s(&mut self, n: usize) -> Option<Vec<f64>> {
@@ -193,9 +242,10 @@ impl Words<'_> {
 
     fn shown(&mut self) -> Option<Shown> {
         (self.u32()? == FORMAT).then_some(())?;
-        let (settings, averages_set, average_type, waterfall) = (self.u32()?, self.u32()?, self.text()?, self.text()?);
+        let (settings, averages_set, average_type) = (self.u32()?, self.u32()?, self.text()?);
+        let active = (self.u32()? as usize).checked_sub(1)?;
         let panes = (0..self.u32()?).map(|_| self.pane()).collect::<Option<Vec<_>>>()?;
-        Some(Shown { settings, averages_set, average_type, waterfall, panes })
+        Some(Shown { settings, averages_set, average_type, active, panes })
     }
 
     /// A state record's words after its kind and its 0 points.

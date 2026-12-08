@@ -7,9 +7,9 @@
 use crate::font;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-use sr835::{FFT_TOP, Marker};
-use sr835::convert::{Curves, log_y};
-use sr835::stream::{Chunk, Conversions, Spectrum, TIME, Waiting};
+use sr835::FFT_TOP;
+use sr835::convert::{Curves, Reading, log_y, record};
+use sr835::stream::{Chunk, Conversions, Pane, PaneType, Spectrum, Waiting};
 
 pub const BACK: u32 = 0x00_00_00;
 // The instrument's own colours.
@@ -18,6 +18,8 @@ pub const WHITE: u32 = 0xFF_FF_FF;
 pub const DIM: u32 = 0xAA_AA_AA;
 pub const CAPTION: u32 = 0x96_96_96;
 pub const YELLOW: u32 = 0xDC_C8_00;
+/// The bar along the active pane's left edge.
+pub const ACTIVE: u32 = 0xF0_BE_3C;
 pub const GRID: u32 = 0x37_37_37;
 pub const BAD: u32 = 0xF8_51_49;
 pub const MARK: u32 = 0xD2_99_22;
@@ -890,13 +892,11 @@ fn triangle(c: &mut Canvas, x: i32, y: i32, n: usize, color: u32) {
     c.text(x - 5, y - 26, 2, &n.to_string(), WHITE);
 }
 
-/// The instrument's waterfall settings (`ANALyzer:WATerfall`): OFF,
-/// SPLIT, FULL or PERSPECTIVE; the spectra kept; the spectra in 3-D, their
-/// skew in degrees and their height as a fraction of the plot; and the
-/// fraction of the scale drawn as background.
+/// The instrument's waterfall settings: the spectra kept; the spectra in
+/// 3-D, their skew in degrees and their height as a fraction of the plot;
+/// and the fraction of the scale drawn as background.
 #[derive(Clone, Default)]
 pub struct WfSet {
-    pub mode: String,
     pub depth: usize,
     pub traces: usize,
     pub skew: f64,
@@ -1054,65 +1054,43 @@ pub fn waiting(c: &mut Canvas, r: Rect, w: &Waiting) {
 
 pub struct Analyzed<'a> {
     pub s: &'a Spectrum,
+    pub pane: &'a Pane,
     pub curves: &'a Result<Curves, String>,
-    pub marks: &'a [Marker],
-    pub unit: &'a str,
-    pub shows: Option<(f64, f64)>,
+    pub readings: &'a [Reading],
     pub wf: &'a Waterfall,
-    pub set: &'a WfSet,
-    /// The instrument's y range: the plot's bottom and top.
-    pub scale: Option<(f64, f64)>,
 }
 
 /// The instrument's plot has ten divisions down.
 const Y_DIVS: f64 = 10.0;
 
-/// What a pane of the plot draws.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum PaneType {
-    Curve,
-    Waterfall,
-    Perspective,
-}
-
-/// The plot's panes, top down: each one's type and its share of the
-/// plot's height, as the waterfall's mode lays them out.
-fn panes_of(mode: &str) -> Vec<(PaneType, f64)> {
-    match mode {
-        "SPLIT" => vec![(PaneType::Curve, 0.4), (PaneType::Waterfall, 0.6)],
-        "FULL" => vec![(PaneType::Waterfall, 1.0)],
-        "PERSPECTIVE" => vec![(PaneType::Perspective, 1.0)],
-        _ => vec![(PaneType::Curve, 1.0)],
-    }
-}
-
-/// The panes' rectangles in `whole`, top down, 4 units apart.
-fn stack(whole: Rect, panes: &[(PaneType, f64)]) -> Vec<(PaneType, Rect)> {
-    let gaps = 4 * (panes.len() as i32 - 1);
+/// The panes' rectangles in `whole`, top down, 4 units apart, sharing its
+/// height in the ratio of their sizes.
+pub fn stack(whole: Rect, sizes: &[f64]) -> Vec<Rect> {
+    let gaps = 4 * (sizes.len() as i32 - 1);
+    let total: f64 = sizes.iter().sum();
     let mut y = whole.y;
-    panes
+    sizes
         .iter()
         .enumerate()
-        .map(|(i, &(kind, share))| {
-            let h = match i + 1 == panes.len() {
+        .map(|(i, &size)| {
+            let h = match i + 1 == sizes.len() {
                 true => whole.y + whole.h - y,
-                false => ((whole.h - gaps) as f64 * share).round() as i32,
+                false => ((whole.h - gaps) as f64 * size / total).round() as i32,
             };
             let r = Rect { y, h, ..whole };
             y += h + 4;
-            (kind, r)
+            r
         })
         .collect()
 }
 
-/// The spectrum, its markers on the trace they read, and their readings
-/// at the plot's top right, one line a marker, as the instrument shows
-/// them.
-pub fn spectrum(c: &mut Canvas, whole: Rect, view: &mut View, an: &Analyzed) -> Placed {
-    let Analyzed { s, curves, marks, unit, shows, wf, set, scale: set_scale } = *an;
-    let pane = s.shown.panes.first();
-    let log_y = pane.is_some_and(log_y);
-    // Why the plot has no points: the converter's reason, or points the
+/// One pane of the analyzer's plot as the instrument draws it: a curve
+/// with its markers and their readings at its top right, a waterfall, or
+/// a 3-D view.
+pub fn pane(c: &mut Canvas, r: Rect, view: &mut View, an: &Analyzed) -> Placed {
+    let Analyzed { s, pane, curves, readings: marks, wf } = *an;
+    let log_y = log_y(pane);
+    // Why the pane has no points: the converter's reason, or points the
     // plot cannot place.
     let why = match curves {
         Ok(c) if c.xs.is_some() => Some("blitscope does not draw segmented spectra yet"),
@@ -1120,15 +1098,7 @@ pub fn spectrum(c: &mut Canvas, whole: Rect, view: &mut View, an: &Analyzed) -> 
         Err(e) => Some(e.as_str()),
     };
     let curves = curves.as_ref().ok().filter(|c| c.xs.is_none());
-    // The unit as the plot writes it, where the spectrum says.
-    let unit = pane.map_or(unit, |p| p.y_unit.as_str());
-    let time = s.kind & TIME != 0;
-    // A record has no waterfall.
-    let panes = stack(whole, &panes_of(if time { "OFF" } else { set.mode.as_str() }));
-    // The curve pane the markers and the view act on, else the whole plot.
-    let curve = panes.iter().find(|(k, _)| *k == PaneType::Curve);
-    let (r, trace) = curve.map_or((whole, false), |&(_, r)| (r, true));
-    c.grid(r, 10, Y_DIVS as i32);
+    let record = record(pane);
     let mut traces: Vec<Vec<f32>> = Vec::new();
     // The x axis is in Hz (seconds on a record), over what the analyzer
     // can show, so that the view may reach past the points that came.
@@ -1140,36 +1110,43 @@ pub fn spectrum(c: &mut Canvas, whole: Rect, view: &mut View, an: &Analyzed) -> 
     }
     let points = traces.first().map_or(0, |t| t.len());
     let measured = (f0, f0 + step * points as f64);
-    let (own, most) = match (time, shows) {
-        (false, Some(r)) => (r, (0.0, FFT_TOP)),
-        _ => (measured, measured),
+    let (own, most) = match record {
+        false => (pane.x_shown, (0.0, FFT_TOP)),
+        true => (measured, measured),
     };
     let (first, end) = view.x(own, most);
     let index = |f: f64| ((f - f0) / step).clamp(0.0, points as f64);
     let (a, z) = (index(first).floor() as usize, index(end).ceil() as usize);
     let (lo, hi) = traces.iter().flat_map(|t| &t[a..z.max(a)]).filter(|v| v.is_finite()).fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
-    // The instrument's scale, while the plot shows its values; else one
+    // The instrument's scale, once it has laid the pane out; else one
     // that fits the points shown.
-    let scale = match (pane, set_scale) {
-        (Some(_), Some((lo, hi))) if log_y => (lo.log10(), hi.log10()),
-        (Some(_), Some(r)) => r,
-        _ => {
+    let scale = match pane.scale {
+        Some((lo, hi)) if log_y => (lo.log10(), hi.log10()),
+        Some(r) => r,
+        None => {
             let (lo, hi) = range(lo, hi);
             (lo as f64, hi as f64)
         }
     };
     let scale = view.y((scale.0 as f32, scale.1 as f32));
-    view.drawn(whole, c.phys(r));
-    for &(kind, p) in &panes {
-        match kind {
-            PaneType::Waterfall => rows(c, p, wf, set, (first, end), scale),
-            PaneType::Perspective => perspective(c, p, wf, set, (first, end), scale),
-            PaneType::Curve => {}
+    view.drawn(r, c.phys(r));
+    let mut placed = Placed { r, first, end, marks: Vec::new() };
+    let [depth, traces_3d, skew, height, floor] = pane.waterfall;
+    let set = WfSet { depth: depth as usize, traces: traces_3d as usize, skew, height: height / 100.0, floor: floor / 100.0 };
+    match pane.kind {
+        PaneType::Waterfall => {
+            rows(c, r, wf, &set, (first, end), scale);
+            return placed;
         }
+        PaneType::Perspective => {
+            perspective(c, r, wf, &set, (first, end), scale);
+            return placed;
+        }
+        PaneType::Curve => c.grid(r, 10, Y_DIVS as i32),
     }
     // A column for each screen pixel across the plot.
     let w = inside(c.phys(r));
-    for (t, &color) in traces.iter().zip(&TRACES).filter(|_| trace) {
+    for (t, &color) in traces.iter().zip(&TRACES) {
         // Each column's lowest and highest of the points under it, or of
         // the one it lies on.
         let (mut lows, mut highs) = (vec![f32::NAN; w], vec![f32::NAN; w]);
@@ -1187,28 +1164,17 @@ pub fn spectrum(c: &mut Canvas, whole: Rect, view: &mut View, an: &Analyzed) -> 
         let w = 12 * why.chars().count() as i32;
         c.text(r.x + (r.w - w) / 2, r.y + r.h / 2 - 7, 2, why, YELLOW);
     }
-    let mut placed = Placed { r, first, end, marks: Vec::new() };
-    let x_unit = if time { "s" } else { "Hz" };
+    let (x_unit, per) = if record { ("s", 1.0) } else { (pane.x_unit.as_str(), pane.x_per_hz) };
     let mut table = Vec::new();
-    for m in marks.iter().filter(|_| trace) {
-        let t = usize::from(m.source == "SECOND" && traces.len() > 1);
+    for m in marks {
         let i = ((m.at - f0) / step).round();
         if (first..end).contains(&m.at) && (0.0..points as f64).contains(&i) {
             let x = r.x + 1 + ((m.at - first) / (end - first) * inside(r) as f64) as i32;
-            let y = to_yf(r, scale, traces[t][i as usize]) as i32;
-            triangle(c, x, y, m.n, TRACES[t]);
+            let y = to_yf(r, scale, traces[m.curve][i as usize]) as i32;
+            triangle(c, x, y, m.n, TRACES[m.curve]);
             placed.marks.push((m.n, x, y));
         }
-        // The values shown at the marker, where the spectrum carries them.
-        let mut m = m.clone();
-        if curves.is_some() && m.difference.is_none() {
-            let at = |t: &Vec<f32>| ((0.0..points as f64).contains(&i) && (first..=end).contains(&m.at)).then(|| t[i as usize] as f64).map(|v| if log_y { 10f64.powf(v) } else { v });
-            m.values = match m.source.as_str() {
-                "BOTH" => traces.iter().take(2).map(at).collect(),
-                _ => vec![traces.get(t).and_then(at)],
-            };
-        }
-        table.push(reading(&m, unit, x_unit));
+        table.push(reading(m, pane.markers[m.n - 1].relative, &pane.y_unit, x_unit, per));
     }
     readings(c, r, &table);
     placed
@@ -1256,21 +1222,22 @@ pub fn readings(c: &mut Canvas, r: Rect, rows: &[(String, String)]) {
     }
 }
 
-/// A marker's reading: its position and its value.
-pub fn reading(m: &Marker, unit: &str, x_unit: &str) -> (String, String) {
-    let (place, val) = match m.difference {
+/// A marker's reading: its position and its value; relative to marker
+/// `relative` (9 the offset point), the differences.  `per` converts its
+/// frequency to `x_unit`.
+pub fn reading(m: &Reading, relative: u8, unit: &str, x_unit: &str, per: f64) -> (String, String) {
+    match m.difference {
         Some((dx, dv)) => {
-            let against = m.relative.strip_prefix('M').unwrap_or("O");
-            (format!("{}−{against}:  {}", m.n, eng4(dx, x_unit)), format!("{} {unit}", three(dv)))
+            let against = if relative == 9 { "O".to_string() } else { relative.to_string() };
+            (format!("{}−{against}:  {}", m.n, eng4(dx * per, x_unit)), format!("{} {unit}", three(dv)))
         }
         None => {
-            let v: Vec<String> = m.values.iter().flatten().map(|&v| three(v)).collect();
+            let v: Vec<String> = m.values.iter().filter(|v| v.is_finite()).map(|&v| three(v)).collect();
             let val = match v.len() == m.values.len() && !v.is_empty() {
                 true => format!("{} {unit}", v.join(" / ")),
                 false => "—".into(),
             };
-            (format!("{}:  {}", m.n, eng4(m.at, x_unit)), val)
+            (format!("{}:  {}", m.n, eng4(m.at * per, x_unit)), val)
         }
-    };
-    (place, val)
+    }
 }

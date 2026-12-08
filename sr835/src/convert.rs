@@ -5,7 +5,7 @@
 // arrays as the instrument works it out: each measurement's values in its
 // unit.
 
-use crate::stream::{CROSS, POWER_A, POWER_B, Pane, Spectrum, TIME, ZOOM};
+use crate::stream::{CROSS, MarkerSet, POWER_A, POWER_B, Pane, Spectrum, TIME, ZOOM};
 use std::f64::consts::{SQRT_2, TAU};
 
 /// The settings a unit reads beyond the pane's tokens, as
@@ -24,12 +24,26 @@ pub struct Units {
 
 /// A pane's values: its traces, against x evenly spaced from `x0` by
 /// `step` (Hz, or seconds for a record and a correlation), or against
-/// `xs`.
+/// `xs`.  A spectrum's curves keep their powers in V² too, and each
+/// point's RBW, which a wide marker's mean reads.
 pub struct Curves {
     pub x0: f64,
     pub step: f64,
     pub xs: Option<Vec<f64>>,
     pub y: Vec<Vec<f32>>,
+    pub power: Vec<Vec<f32>>,
+    pub rbw: Vec<f64>,
+}
+
+impl Curves {
+    /// Point k's x.
+    pub fn x(&self, k: usize) -> f64 {
+        self.xs.as_ref().map_or(self.x0 + self.step * k as f64, |xs| xs[k])
+    }
+
+    fn len(&self) -> usize {
+        self.y.first().map_or(0, Vec::len)
+    }
 }
 
 /// The values pane `p` shows of `s`, or why there are none.
@@ -71,14 +85,19 @@ pub fn curves(s: &Spectrum, p: &Pane, u: &Units) -> Result<Curves, String> {
             Some((f, _)) => (s.f0, Some(f.clone())),
             None => (s.f0, None),
         };
-        Ok(Curves { x0, step: s.step, xs, y })
+        Ok(Curves { x0, step: s.step, xs, y, power: Vec::new(), rbw: rbw.clone() })
     };
-    let record = |y: Vec<Vec<f32>>, x0: f64, step: f64| Ok(Curves { x0, step, xs: None, y });
+    let record = |y: Vec<Vec<f32>>, x0: f64, step: f64| Ok(Curves { x0, step, xs: None, y, power: Vec::new(), rbw: Vec::new() });
     // The pane's inputs, A as 0 and B as 1, in the order of its curves.
     let inputs: Vec<usize> = p.inputs.chars().filter_map(|c| "AB".find(c)).collect();
     match p.meas.as_str() {
         "SPECTRUM" if p.part != "MAGNITUDE" => Err("the stream carries the spectra's powers, not their phases".into()),
-        "SPECTRUM" => spectrum(inputs.iter().map(|&c| Ok(level(&wide(power(c)?)))).collect::<Result<_, String>>()?),
+        "SPECTRUM" => {
+            let power: Vec<Vec<f32>> = inputs.iter().map(|&c| power(c).map(<[f32]>::to_vec)).collect::<Result<_, String>>()?;
+            let mut c = spectrum(power.iter().map(|p| level(&wide(p))).collect())?;
+            c.power = power;
+            Ok(c)
+        }
         "CROSS" | "TRANSFER" => {
             let x = cross()?;
             let transfer = p.meas == "TRANSFER";
@@ -160,6 +179,146 @@ pub fn curves(s: &Spectrum, p: &Pane, u: &Units) -> Result<Curves, String> {
         }
         m => Err(format!("blitscope does not draw the {m} measurement yet")),
     }
+}
+
+/// A marker's reading as the panel works it out: where it reads, the
+/// value of each curve it reads (NaN off the frequencies shown), and,
+/// relative to another marker or the offset point, the differences of
+/// place and of first value.
+#[derive(Clone, Debug)]
+pub struct Reading {
+    /// 1 to 8.
+    pub n: usize,
+    /// The curve it stands on, 0 or 1.
+    pub curve: usize,
+    pub at: f64,
+    pub values: Vec<f64>,
+    pub difference: Option<(f64, f64)>,
+}
+
+/// The readings of pane `p`'s markers that are on, over its curves `c`;
+/// none on a view that takes no markers.
+pub fn readings(c: &Curves, p: &Pane, s: &Spectrum, u: &Units) -> Vec<Reading> {
+    if c.len() == 0 || matches!(p.meas.as_str(), "HISTOGRAM" | "ORBIT") || p.display == "NYQUIST" {
+        return Vec::new();
+    }
+    let read = |m: &MarkerSet, n: usize| -> Option<Reading> {
+        let at = place(c, p, m);
+        let second = c.y.len() > 1;
+        let curve = if second { usize::from(m.source == 1) } else { 0 };
+        let (at, a) = read_at(c, p, s, u, m, at, curve)?;
+        let mut values = vec![a];
+        if second && m.source == 2 {
+            values.push(read_at(c, p, s, u, m, at, 1).map_or(f64::NAN, |r| r.1));
+        }
+        Some(Reading { n, curve, at, values, difference: None })
+    };
+    let all: Vec<Option<Reading>> = p.markers.iter().enumerate().map(|(i, m)| read(m, i + 1)).collect();
+    p.markers
+        .iter()
+        .zip(&all)
+        .filter(|(m, _)| m.on)
+        .filter_map(|(m, r)| {
+            let mut r = r.clone()?;
+            r.difference = match m.relative {
+                0 => None,
+                9 => Some((r.at - p.offset.0, r.values[0] - p.offset.1)),
+                k => all[usize::from(k) - 1].as_ref().map(|o| (r.at - o.at, r.values[0] - o.values[0])),
+            };
+            Some(r)
+        })
+        .collect()
+}
+
+/// A time record or a correlation, which runs in seconds over all its
+/// points.
+pub fn record(p: &Pane) -> bool {
+    matches!(p.meas.as_str(), "TIME" | "LIVE" | "ACORR" | "XCORR")
+}
+
+/// The points the pane shows: those within its frequencies, or a record's
+/// all.
+fn shown(c: &Curves, p: &Pane) -> std::ops::Range<usize> {
+    let n = c.len();
+    if record(p) {
+        return 0..n;
+    }
+    let (lo, hi) = p.x_shown;
+    let first = (0..n).find(|&k| c.x(k) >= lo).unwrap_or(n);
+    let end = (first..n).find(|&k| c.x(k) > hi).unwrap_or(n);
+    first..end
+}
+
+/// The point nearest x.
+fn near(c: &Curves, x: f64) -> Option<usize> {
+    let n = c.len();
+    let i = (0..n).find(|&k| c.x(k) >= x).unwrap_or(n);
+    let back = i == n || i > 0 && x - c.x(i - 1) <= c.x(i) - x;
+    (n > 0).then(|| i - usize::from(back))
+}
+
+/// The highest (lowest) finite of y's points ks.
+fn best(ks: impl Iterator<Item = usize>, y: &[f32], max: bool) -> Option<usize> {
+    let ks = ks.filter(|&k| y[k].is_finite());
+    let cmp = |a: &usize, b: &usize| y[*a].total_cmp(&y[*b]);
+    if max { ks.max_by(cmp) } else { ks.min_by(cmp) }
+}
+
+/// Whether point k stands above both its neighbours, a run of equal points
+/// as one, at an end of y above its one.
+fn turn(y: &[f32], k: usize) -> bool {
+    let out = |q: f32| q < y[k];
+    let left = k.checked_sub(1).map(|j| y[j]);
+    let right = || y[k..].iter().copied().find(|&q| q != y[k]);
+    y[k].is_finite() && left.is_none_or(out) && right().map_or(left.is_some(), out)
+}
+
+/// Where a marker stands: as set, or tracking, on the peak shown of the
+/// first curve.
+fn place(c: &Curves, p: &Pane, m: &MarkerSet) -> f64 {
+    let set = if record(p) { m.x } else { m.frequency };
+    let y = &c.y[0];
+    let peak = best(shown(c, p).filter(|&k| turn(y, k)), y, true).map(|k| c.x(k));
+    if m.track { peak.unwrap_or(set) } else { set }
+}
+
+/// What a marker reads at x of curve `curve`, as wide as it reads: where
+/// and the value.
+fn read_at(c: &Curves, p: &Pane, s: &Spectrum, u: &Units, m: &MarkerSet, x: f64, curve: usize) -> Option<(f64, f64)> {
+    let y = c.y.get(curve)?;
+    let (lo, hi) = p.x_shown;
+    if !record(p) && (x < lo || x > hi) {
+        return Some((x, f64::NAN));
+    }
+    let k = near(c, x)?;
+    let nearest = y[k].is_finite().then_some((c.x(k), f64::from(y[k])));
+    let width = if record(p) || c.len() < 2 { 0 } else { m.width };
+    let after = (0..c.len()).find(|&j| c.x(j) > x).unwrap_or(c.len());
+    if width == 1 && after > 0 && after < y.len() {
+        let t = (x - c.x(after - 1)) / (c.x(after) - c.x(after - 1));
+        let between = f64::from(y[after - 1]) + t * f64::from(y[after] - y[after - 1]);
+        return Some((x, between)).filter(|p| p.1.is_finite());
+    }
+    if width != 2 {
+        return nearest;
+    }
+    let w = [0.5, 1.0, 2.0, 5.0][usize::from(m.band)] * (hi - lo) / 10.0;
+    let ks = near(c, x - w / 2.0)?..=near(c, x + w / 2.0)?;
+    if m.seek < 2 {
+        return best(ks, y, m.seek == 0).map(|k| (c.x(k), f64::from(y[k])));
+    }
+    // The mean: of the powers, in the pane's unit, where it has them.
+    let src = c.power.get(curve).unwrap_or(y);
+    let (mut sum, mut bw, mut count) = (0.0, 0.0, 0.0);
+    for k in ks.filter(|&k| src[k].is_finite()) {
+        sum += f64::from(src[k]);
+        bw += c.rbw.get(k).copied().unwrap_or(0.0);
+        count += 1.0;
+    }
+    (count > 0.0).then(|| match c.power.is_empty() {
+        true => (x, sum / count),
+        false => (x, unit(sum / count, &p.unit, bw / count, 1.0 / s.step, u)),
+    })
 }
 
 /// Whether the pane's values are drawn on a log axis: a magnitude not in

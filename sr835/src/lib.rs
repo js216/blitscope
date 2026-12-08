@@ -247,50 +247,6 @@ impl Sr835 {
         }
     }
 
-    /// The analyzer's markers that are on, as FFT mode reads them; none
-    /// on a view that takes no markers (a histogram, an orbit, a Nyquist
-    /// plot).
-    pub fn markers(&mut self) -> io::Result<Vec<Marker>> {
-        let all: Vec<String> = (1..=8).map(|n| format!(":ANALyzer:MARKer{n}:STATe?")).collect();
-        let states = self.query(&all.join(";"))?;
-        let on = states.split(';').enumerate().filter(|(_, s)| s.trim() == "1").map(|(i, _)| i + 1);
-        let mut found = Vec::new();
-        for n in on.collect::<Vec<_>>() {
-            let m = format!(":ANALyzer:MARKer{n}");
-            let a = match self.query(&format!("{m}:VALue?;{m}:SOURce?;{m}:RELative?")) {
-                Err(e) if e.kind() == io::ErrorKind::TimedOut => continue,
-                a => a?,
-            };
-            let bad = || io::Error::new(io::ErrorKind::InvalidData, format!("{m} answered {a:?}"));
-            let [value, source, relative] = a.split(';').collect::<Vec<_>>()[..] else { return Err(bad()) };
-            // A refused query of a line answers empty, and its reason is
-            // queued: no reading yet, such as before the first spectrum of
-            // the settings in force.  The marker stands where it is set,
-            // with no value.
-            let v = match value.trim().is_empty() {
-                true => {
-                    self.query("SYSTem:ERRor?")?;
-                    vec![self.query(&format!("{m}:FREQuency?"))?.trim().parse().map_err(|_| bad())?]
-                }
-                false => numbers(value).ok_or_else(bad)?,
-            };
-            let (&at, values) = v.split_first().ok_or_else(bad)?;
-            let relative = relative.trim().to_string();
-            let difference = match relative.as_str() {
-                "OFF" => None,
-                _ => match numbers(&self.query(&format!("{m}:DIFFerence?"))?).as_deref() {
-                    Some(&[x, y, ..]) => Some((x, y)),
-                    _ => return Err(bad()),
-                },
-            };
-            // 9.91E37 is SCPI's not-a-number: a marker outside the
-            // frequencies shown.
-            let values = values.iter().map(|&v| (v < 9.9e37).then_some(v)).collect();
-            found.push(Marker { n, at, values, source: source.trim().to_string(), relative, difference });
-        }
-        Ok(found)
-    }
-
     /// FFT mode's menu, as the front panel's sidebar shows it.
     pub fn menu(&mut self) -> io::Result<Vec<menu::Page>> {
         menu::parse(&self.query_block("SYSTem:MENU?")?)
@@ -325,32 +281,6 @@ impl Sr835 {
             _ => Err(bad()),
         }
     }
-}
-
-/// One of the analyzer's markers.
-#[derive(Clone, Debug)]
-pub struct Marker {
-    /// 1 to 8.
-    pub n: usize,
-    /// Where it reads: a frequency in Hz, or on a record a time or lag in
-    /// seconds.
-    pub at: f64,
-    /// The value shown there, in the unit shown, or none outside the
-    /// frequencies shown; the first trace's and the second's when it
-    /// reads both.  Empty while the instrument has no reading for the
-    /// settings in force.
-    pub values: Vec<Option<f64>>,
-    /// The trace it reads with two traces: FIRST, SECOND or BOTH.
-    pub source: String,
-    /// What it reads against: OFF, M1 to M8, or OFFSET.
-    pub relative: String,
-    /// Where it reads and its value less those of what it reads against.
-    pub difference: Option<(f64, f64)>,
-}
-
-/// Numbers a comma apart.
-fn numbers(a: &str) -> Option<Vec<f64>> {
-    a.split(',').map(|s| s.trim().parse().ok()).collect()
 }
 
 impl Drop for Sr835 {

@@ -12,16 +12,16 @@ mod x11;
 
 use edit::Edit;
 use sr835::convert::Curves;
-use sr835::stream::{Data, Spectrum, Stream, Waiting};
+use sr835::stream::{Data, Pane, PaneType, Spectrum, Stream, Waiting};
 use sr835::menu::{Field, Item};
-use sr835::{Marker, Reading, Sr835};
+use sr835::{Reading, Sr835};
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use view::{ADC_RATE, Analyzed, BACK, BAD, CAPTION, Canvas, DIM, WHITE, YELLOW, Rect, Scope, TEXT, Trace, View, WfSet, eng};
+use view::{ADC_RATE, Analyzed, BACK, BAD, CAPTION, Canvas, DIM, WHITE, YELLOW, Rect, Scope, TEXT, Trace, View, eng};
 use x11::{Display, Event, Key, Keys};
 
 const USAGE: &str = "usage: blitscope [-name instance] [-stream source] [host | usb]\n\
@@ -106,23 +106,10 @@ enum Msg {
     Values(Vec<(String, String)>),
 }
 
-/// What the analyzer shows.
+/// What the analyzer shows that the stream does not carry.
 struct Analyzer {
-    markers: Vec<Marker>,
-    unit: String,
-    /// The start and stop frequencies.
-    range: (f64, f64),
-    /// The measurement, as `ANALyzer:MEASure?` names it.
-    meas: String,
-    waterfall: WfSet,
     /// The lines above and under the plot.
     lines: Vec<Item>,
-    /// The averaging's type and the number set.
-    averaging: (String, f64),
-    /// The plot's y range: its bottom and its top, in the unit shown;
-    /// none while the instrument has no spectrum of the settings in force
-    /// or a linear scale fits itself.
-    scale: Option<(f64, f64)>,
     /// The settings the units read.
     units: sr835::convert::Units,
 }
@@ -486,62 +473,19 @@ impl Control {
         let _ = self.out.send(Msg::Values(found));
     }
 
-    /// Passes on what the analyzer shows, in FFT mode.
-    fn markers(&mut self) {
+    /// Passes on what the analyzer shows that the stream does not carry,
+    /// in FFT mode, and says what the instrument queued against it.
+    fn analyzer(&mut self) {
         let Some(dev) = self.dev.as_mut().filter(|_| self.mode == "FFT") else { return };
-        let read = |dev: &mut Sr835| -> io::Result<Analyzer> {
-            let markers = dev.markers()?;
-            let unit = dev.query(":ANALyzer:UNIT?")?;
-            let a = dev.query(":ANALyzer:STARt?;:ANALyzer:STOP?")?;
-            let bad = || io::Error::new(ErrorKind::InvalidData, format!("start and stop answered {a:?}"));
-            let (lo, hi) = a.split_once(';').ok_or_else(bad)?;
-            let range = (lo.trim().parse().map_err(|_| bad())?, hi.trim().parse().map_err(|_| bad())?);
-            let w = ":ANALyzer:WATerfall";
-            let a = dev.query(&format!("{w}?;{w}:DEPTh?;{w}:ZRANge?;{w}:SKEW?;{w}:HEIGht?;{w}:BASeline?;:ANALyzer:MEASure?"))?;
-            let bad = || io::Error::new(ErrorKind::InvalidData, format!("the waterfall's settings answered {a:?}"));
-            let f: Vec<&str> = a.split(';').map(str::trim).collect();
-            let [mode, depth, traces, skew, height, floor, meas] = f[..] else { return Err(bad()) };
-            let n = |v: &str| v.parse::<f64>().map_err(|_| bad());
-            let waterfall = WfSet {
-                mode: mode.into(),
-                depth: n(depth)? as usize,
-                traces: n(traces)? as usize,
-                skew: n(skew)?,
-                height: n(height)? / 100.0,
-                floor: n(floor)? / 100.0,
-            };
-            let lines = dev.lines()?;
-            let a = dev.query(":ANALyzer:AVERage:TYPE?;:ANALyzer:AVERage:COUNt?")?;
-            let bad = || io::Error::new(ErrorKind::InvalidData, format!("the averaging answered {a:?}"));
-            let (kind, n) = a.split_once(';').ok_or_else(bad)?;
-            let averaging = (kind.trim().to_string(), n.trim().parse().map_err(|_| bad())?);
-            let a = dev.query(":ANALyzer:SCALe:BOTTom?;:ANALyzer:SCALe:TOP?")?;
-            let bad = || io::Error::new(ErrorKind::InvalidData, format!("the scale answered {a:?}"));
-            let (lo, hi) = a.split_once(';').ok_or_else(bad)?;
-            // A refused query answers empty, its reason queued: both are
-            // refused until a spectrum of the settings in force has come,
-            // and the queue is emptied below.
-            let scale = match lo.trim().is_empty() || hi.trim().is_empty() {
-                true => None,
-                false => Some((lo.trim().parse().map_err(|_| bad())?, hi.trim().parse().map_err(|_| bad())?)),
-            };
-            let units = dev.units()?;
-            Ok(Analyzer { markers, unit, range, meas: meas.into(), waterfall, lines, averaging, scale, units })
-        };
+        let read = |dev: &mut Sr835| -> io::Result<Analyzer> { Ok(Analyzer { lines: dev.lines()?, units: dev.units()? }) };
         match read(dev) {
             Ok(a) => _ = self.out.send(Msg::Analyzer(a, self.done)),
             Err(e) if e.kind() == ErrorKind::TimedOut => self.say(e.to_string(), false),
             Err(e) => return self.lost(e),
         }
-        // The queue is left empty: the refusals of a spectrum not yet come
-        // are expected, anything else is said.
         match self.errors() {
-            Ok(e) => {
-                let other: Vec<String> = e.into_iter().filter(|e| !e.starts_with("-230,")).collect();
-                if !other.is_empty() {
-                    self.say(format!("reading the analyzer: {}", other.join("; ")), false);
-                }
-            }
+            Ok(e) if e.is_empty() => {}
+            Ok(e) => self.say(e.join("; "), false),
             Err(e) => self.lost(e),
         }
     }
@@ -575,7 +519,7 @@ impl Control {
                 Ok(()) => {}
             }
             if analyzer {
-                self.markers();
+                self.analyzer();
             }
             if page {
                 self.values();
@@ -700,7 +644,8 @@ struct Drag {
 enum Plot {
     Demod(usize),
     Scope,
-    Spectrum,
+    /// A pane of the analyzer's plot, from 0.
+    Pane(usize),
 }
 
 fn name(link: &Link) -> String {
@@ -725,18 +670,16 @@ struct App {
     scope: Scope,
     scope_heard: Option<Instant>,
     spectrum: Option<Spectrum>,
-    /// What the spectrum's upper pane shows, or why it shows nothing; and
-    /// the settings its units read.
-    curves: Result<Curves, String>,
+    /// What each pane shows, or why it shows nothing, and its markers'
+    /// readings; and the settings the units read.
+    curves: Vec<Result<Curves, String>>,
+    marks: Vec<Vec<sr835::convert::Reading>>,
     units: Option<sr835::convert::Units>,
     /// Why no spectrum comes, as the instrument last said.
     waiting: Waiting,
     spectrum_heard: Option<Instant>,
     spectra_lost: u64,
-    spectrum_view: View,
-    markers: Vec<Marker>,
-    unit: String,
-    meas: String,
+    views: [View; 3],
     /// FFT mode's lines above and under the plot, and where the last frame
     /// put the items a click opens a keypad for.
     lines: Vec<Item>,
@@ -746,19 +689,15 @@ struct App {
     editing: Option<(Field, Edit)>,
     /// Where the RBW's Auto key was drawn while the RBW is edited.
     auto_rbw: Option<Rect>,
-    averaging: (String, f64),
-    /// The plot's y range, bottom and top, as the instrument has it, and
-    /// the one last sent with the command that sent it.
-    scale: Option<(f64, f64)>,
-    scaling: Option<(u64, (f32, f32))>,
+    /// The command that last sent a pane's y range, the pane, and the
+    /// range.
+    scaling: Option<(u64, usize, (f32, f32))>,
     /// The settings' serial of the spectra the analyzer was last read for.
     read_for: Option<u32>,
     /// After new frequencies are sent, the serial of the spectra before
     /// them: until spectra of the new settings come, the instrument takes
     /// no scale.
     awaiting: Option<u32>,
-    /// The y unit as the plot last wrote it.
-    y_unit: String,
     /// The source Stop ended, which Start streams again.
     stopped: Option<&'static str>,
     /// The source streamed when the instrument closed the link, while it
@@ -769,20 +708,25 @@ struct App {
     /// FFT mode's sidebar, and the headers it last asked to be watched.
     side: Option<side::Side>,
     watched: Vec<String>,
-    waterfall: view::Waterfall,
-    wf_set: WfSet,
-    /// Where the last spectrum put its x axis and its markers.
-    placed: Option<view::Placed>,
-    /// A marker dragged, and where to: until the instrument has it, the
-    /// command's number.
-    moved: Option<(usize, f64, Option<u64>)>,
+    /// Each pane's waterfall, and what it shows, which starts it afresh
+    /// when it changes.
+    waterfalls: [view::Waterfall; 3],
+    wf_keys: [String; 3],
+    /// Where the last frame put each pane, its x axis and its markers.
+    placed: Vec<view::Placed>,
+    /// A marker dragged: its pane, its number and where to; once dropped,
+    /// the command that sent it, and whether the instrument has done it,
+    /// after which the next spectrum shows it.
+    moved: Option<(usize, usize, f64, Option<u64>, bool)>,
+    /// A divider between panes dragged: the pane above it and the sizes
+    /// shown; once dropped, the same as for a marker.
+    sizing: Option<(usize, Vec<f64>, Option<u64>, bool)>,
     /// The commands sent.
     sent: u64,
-    /// The frequencies the analyzer shows; the command that last sent it
-    /// new ones and the view's range then, until the analyzer has them;
-    /// and when the wheel last turned.
-    range: Option<(f64, f64)>,
-    tuning: Option<(u64, (f64, f64))>,
+    /// The command that last sent the analyzer new frequencies, the pane
+    /// zoomed and its view's range then, until the analyzer has them; and
+    /// when the wheel last turned.
+    tuning: Option<(u64, usize, (f64, f64))>,
     turned: Instant,
     /// The plots the last frame showed.
     drawn: Vec<Plot>,
@@ -825,54 +769,91 @@ impl App {
         }
     }
 
-    /// Works out what the spectrum's upper pane shows, once the units'
-    /// settings are known.
+    /// Works out what each pane shows and its markers' readings, once the
+    /// units' settings are known.
     fn convert(&mut self) {
-        self.curves = match (&self.spectrum, &self.units) {
-            (Some(s), Some(u)) => match s.shown.panes.first() {
-                Some(p) => sr835::convert::curves(s, p, u),
-                None => Err("the plot has no pane".into()),
-            },
-            _ => Err(String::new()),
+        let (Some(s), Some(u)) = (&self.spectrum, &self.units) else {
+            self.curves.clear();
+            self.marks.clear();
+            return;
         };
+        self.curves = s.shown.panes.iter().map(|p| sr835::convert::curves(s, p, u)).collect();
+        self.marks = s.shown.panes.iter().zip(&self.curves).map(|(p, c)| match (c, p.kind) {
+            (Ok(c), PaneType::Curve) => sr835::convert::readings(c, p, s, u),
+            _ => Vec::new(),
+        }).collect();
     }
 
-    /// Sends the frequencies the spectrum's view shows for the analyzer to
+    fn pane(&self, i: usize) -> Option<&Pane> {
+        self.spectrum.as_ref()?.shown.panes.get(i)
+    }
+
+    /// The active pane's measurement, which the sidebar's pages follow.
+    fn meas(&self) -> String {
+        self.spectrum.as_ref().and_then(|s| s.shown.panes.get(s.shown.active)).map_or(String::new(), |p| p.meas.clone())
+    }
+
+    /// The panes' sizes: as a divider dragged leaves them, until the
+    /// instrument has them.
+    fn sizes(&self) -> Vec<f64> {
+        match (&self.sizing, &self.spectrum) {
+            (Some((_, sizes, _, _)), _) => sizes.clone(),
+            (None, Some(s)) => s.shown.panes.iter().map(|p| p.size).collect(),
+            (None, None) => Vec::new(),
+        }
+    }
+
+    /// Makes pane `i` the active one, as a touch on it does on the panel.
+    fn activate(&mut self, i: usize) {
+        let Some(s) = self.spectrum.as_mut().filter(|s| s.shown.active != i) else { return };
+        s.shown.active = i;
+        self.send(Cmd::Set(format!("DISPlay:ACTive {}", i + 1)));
+    }
+
+    /// The divider between two panes at `x, y`: the pane above it.
+    fn divider(&self, x: i32, y: i32) -> Option<usize> {
+        let drawn = |i: usize| self.drawn.contains(&Plot::Pane(i));
+        self.placed.windows(2).enumerate().find(|(i, w)| {
+            let (a, b) = (w[0].r, w[1].r);
+            drawn(*i) && x >= a.x && x < a.x + a.w && y >= a.y + a.h - 4 && y < b.y + 4
+        }).map(|(i, _)| i)
+    }
+
+    /// Sends the frequencies a pane's view shows for the analyzer to
     /// measure, as the panel sends a gesture's once the finger lifts: when
     /// no drag is held and the wheel has rested a moment.
     fn retune(&mut self) {
-        let Some((lo, hi)) = self.spectrum_view.x_set() else { return };
-        let record = self.spectrum.as_ref().is_none_or(|s| s.kind & sr835::stream::TIME != 0);
-        let waiting = self.tuning.is_some_and(|(_, x)| x == (lo, hi));
-        if record || waiting || self.drag.is_some() || self.turned.elapsed() < Duration::from_millis(300) || self.range == Some((lo, hi)) {
+        let Some((i, (lo, hi))) = (0..3).find_map(|i| Some((i, self.views[i].x_set()?))) else { return };
+        let Some(p) = self.pane(i) else { return };
+        let shown = p.x_shown;
+        let waiting = self.tuning.is_some_and(|(_, _, x)| x == (lo, hi));
+        if sr835::convert::record(p) || waiting || self.drag.is_some() || self.turned.elapsed() < Duration::from_millis(300) || shown == (lo, hi) {
             return;
         }
         // A new start keeps the stop and a new stop the start, so the end
         // that moves away from the other goes first.
-        let up = self.range.is_some_and(|(_, stop)| lo >= stop);
         let (start, stop) = (format!("ANALyzer:STARt {lo:.6}"), format!("ANALyzer:STOP {hi:.6}"));
-        let line = if up { format!("{stop};:{start}") } else { format!("{start};:{stop}") };
+        let line = if lo >= shown.1 { format!("{stop};:{start}") } else { format!("{start};:{stop}") };
         self.send(Cmd::Set(line));
-        self.tuning = Some((self.sent, (lo, hi)));
-        self.range = Some((lo, hi));
+        self.tuning = Some((self.sent, i, (lo, hi)));
         self.awaiting = self.spectrum.as_ref().map(|s| s.shown.settings);
     }
 
-    /// Sends the instrument the y range the wheel or a drag left on the
-    /// spectrum, once they have been still for 300 ms: its bottom and top,
-    /// as values on a log axis.
+    /// Sends the instrument the y range the wheel or a drag left on a pane,
+    /// once they have been still for 300 ms: its bottom and top, as values
+    /// on a log axis.
     fn rescale(&mut self) {
-        let Some((lo, hi)) = self.spectrum_view.y_set() else { return };
-        let log = self.spectrum.as_ref().and_then(|s| s.shown.panes.first()).is_some_and(sr835::convert::log_y);
-        let waiting = self.scaling.is_some_and(|(_, y)| y == (lo, hi));
-        if self.scale.is_none() || self.awaiting.is_some() || waiting || self.drag.is_some() || self.turned.elapsed() < Duration::from_millis(300) {
+        let Some((i, (lo, hi))) = (0..3).find_map(|i| Some((i, self.views[i].y_set()?))) else { return };
+        let Some(p) = self.pane(i) else { return };
+        let log = sr835::convert::log_y(p);
+        let waiting = self.scaling.is_some_and(|(_, _, y)| y == (lo, hi));
+        if p.scale.is_none() || self.awaiting.is_some() || waiting || self.drag.is_some() || self.turned.elapsed() < Duration::from_millis(300) {
             return;
         }
         let v = |y: f32| if log { 10f64.powf(y as f64) } else { y as f64 };
         let (bottom, top) = (v(lo), v(hi));
-        self.send(Cmd::Set(format!("ANALyzer:SCALe:TOP {top:.6e};:ANALyzer:SCALe:BOTTom {bottom:.6e}")));
-        self.scaling = Some((self.sent, (lo, hi)));
-        self.scale = Some((bottom, top));
+        self.send(Cmd::Set(format!("DISPlay:ACTive {};:ANALyzer:SCALe:TOP {top:.6e};:ANALyzer:SCALe:BOTTom {bottom:.6e}", i + 1)));
+        self.scaling = Some((self.sent, i, (lo, hi)));
     }
 
     /// Puts back the stream settings and lets go of the instrument.
@@ -880,10 +861,8 @@ impl App {
         self.link = None;
         self.source = None;
         self.readings = [None; 2];
-        self.markers.clear();
         self.lines.clear();
         self.side = None;
-        self.range = None;
         self.mode.clear();
         self.wire = None;
         self.send(Cmd::Disconnect);
@@ -999,12 +978,11 @@ impl App {
     /// spectrum's count of the spectra averaged: Off without averaging;
     /// for RMS and vector averages the count and the number set while it
     /// runs (6/10); else the count.
-    fn averaged(&mut self, have: u32) {
-        let (kind, n) = &self.averaging;
-        let text = match kind.as_str() {
+    fn averaged(&mut self, have: u32, kind: &str, n: u32) {
+        let text = match kind {
             "" => return,
             "NONE" => "Off".to_string(),
-            "RMS" | "VECTOR" if f64::from(have) < *n => format!("{have}/{n}"),
+            "RMS" | "VECTOR" if have < n => format!("{have}/{n}"),
             _ => have.max(1).to_string(),
         };
         for i in &mut self.lines {
@@ -1019,7 +997,7 @@ impl App {
     /// Tells the control thread the headers the sidebar shows, when they
     /// change.
     fn watch(&mut self) {
-        let h = self.side.as_ref().filter(|s| s.shown && self.mode == "FFT").map_or(Vec::new(), |s| s.headers(&self.meas));
+        let h = self.side.as_ref().filter(|s| s.shown && self.mode == "FFT").map_or(Vec::new(), |s| s.headers(&self.meas()));
         if h != self.watched {
             self.watched = h.clone();
             self.send(Cmd::Watch(h));
@@ -1069,8 +1047,21 @@ impl App {
     /// The pointer moved to `x, y` (screen pixels, `z` to a drawing pixel)
     /// with the left button held.
     fn drag(&mut self, x: i32, y: i32, z: i32) {
-        if let (Some((_, at, None)), Some(p)) = (&mut self.moved, &self.placed) {
-            *at = p.at(x / z);
+        if let Some((pane, _, at, None, _)) = &mut self.moved {
+            if let Some(p) = self.placed.get(*pane) {
+                *at = p.at(x / z);
+            }
+            return;
+        }
+        // A divider keeps the sum of its two panes' sizes, each 20 to 100.
+        if let Some((i, sizes, None, _)) = &mut self.sizing {
+            if let (Some(a), Some(b)) = (self.placed.get(*i), self.placed.get(*i + 1)) {
+                let (a, b) = (a.r, b.r);
+                let share = f64::from(y / z - a.y) / f64::from(b.y + b.h - a.y).max(1.0);
+                let sum = sizes[*i] + sizes[*i + 1];
+                let upper = (sum * share).round().clamp(20f64.max(sum - 100.0), 100f64.min(sum - 20.0));
+                (sizes[*i], sizes[*i + 1]) = (upper, sum - upper);
+            }
             return;
         }
         let Some(d) = &mut self.drag else { return };
@@ -1094,7 +1085,7 @@ impl App {
         match p {
             Plot::Demod(i) => &mut self.traces[i].view,
             Plot::Scope => &mut self.scope.view,
-            Plot::Spectrum => &mut self.spectrum_view,
+            Plot::Pane(i) => &mut self.views[i],
         }
     }
 
@@ -1147,7 +1138,24 @@ impl App {
                 Data::Waiting(w) => self.waiting = w,
                 Data::Spectrum(s) => {
                     self.spectra_lost += s.lost as u64;
-                    self.averaged(s.averages);
+                    self.averaged(s.averages, &s.shown.average_type, s.shown.averages_set);
+                    // A marker or divider dropped shows where the instrument
+                    // put it, once it has done the command.
+                    if self.moved.is_some_and(|m| m.4) {
+                        self.moved = None;
+                    }
+                    if self.sizing.as_ref().is_some_and(|m| m.3) {
+                        self.sizing = None;
+                    }
+                    // A pane that shows something else starts its waterfall
+                    // afresh.
+                    for (i, p) in s.shown.panes.iter().enumerate() {
+                        let key = format!("{:?} {} {} {} {} {}", p.kind, p.meas, p.display, p.part, p.unit, p.inputs);
+                        if self.wf_keys[i] != key {
+                            self.waterfalls[i].clear();
+                            self.wf_keys[i] = key;
+                        }
+                    }
                     // Spectra of other settings: what blitscope read of the
                     // analyzer, such as its scale, is read again, once.
                     let settings = s.shown.settings;
@@ -1157,18 +1165,13 @@ impl App {
                     if self.read_for.replace(settings) != Some(settings) {
                         self.send(Cmd::Reread);
                     }
-                    if let Some(p) = s.shown.panes.first() {
-                        self.y_unit = p.y_unit.clone();
-                    }
                     self.spectrum = Some(s);
                     self.convert();
-                    if let (Ok(c), Some(s)) = (&self.curves, &self.spectrum) {
-                        // The curve of the waterfall's input, where the
-                        // pane shows it, else the pane's only curve.
-                        if let Some(p) = s.shown.panes.first() {
-                            let w = s.shown.waterfall.chars().next();
-                            let at = w.and_then(|w| p.inputs.find(w)).unwrap_or(0);
-                            self.waterfall.add(c, at, sr835::convert::log_y(p));
+                    if let Some(s) = &self.spectrum {
+                        for ((p, c), wf) in s.shown.panes.iter().zip(&self.curves).zip(&mut self.waterfalls) {
+                            if let (Ok(c), false) = (c, p.kind == PaneType::Curve) {
+                                wf.add(c, 0, sr835::convert::log_y(p));
+                            }
                         }
                     }
                     self.spectrum_heard = now;
@@ -1227,7 +1230,7 @@ impl App {
         let (p, side, menu) = self.split(l.plot);
         let p = self.lines(c, p, menu.map_or(0, |m| m.w + 8));
         if let Some(r) = side {
-            let meas = self.meas.clone();
+            let meas = self.meas();
             self.side.as_mut().expect("split found it").draw(c, r, &meas);
         }
         // The panel's menu button: three bars.
@@ -1248,22 +1251,26 @@ impl App {
             self.scope.draw(c, p);
             self.drawn.push(Plot::Scope);
         } else if shown[3] || self.source == Some("SPECTRA") {
+            let sizes = self.sizes();
+            let none = Err(String::new());
+            self.placed.clear();
             match &self.spectrum {
                 Some(s) => {
-                    let mut marks = self.markers.clone();
-                    if let Some((n, at, _)) = self.moved {
-                        marks.iter_mut().filter(|m| m.n == n).for_each(|m| m.at = at);
+                    for (i, (r, pane)) in view::stack(p, &sizes).into_iter().zip(&s.shown.panes).enumerate() {
+                        let mut marks = self.marks.get(i).cloned().unwrap_or_default();
+                        if let Some((_, n, at, _, _)) = self.moved.filter(|m| m.0 == i) {
+                            marks.iter_mut().filter(|m| m.n == n).for_each(|m| m.at = at);
+                        }
+                        let curves = self.curves.get(i).unwrap_or(&none);
+                        let an = Analyzed { s, pane, curves, readings: &marks, wf: &self.waterfalls[i] };
+                        self.placed.push(view::pane(c, r, &mut self.views[i], &an));
+                        self.drawn.push(Plot::Pane(i));
                     }
-                    let an = Analyzed { s, curves: &self.curves, marks: &marks, unit: &self.unit, shows: self.range, wf: &self.waterfall, set: &self.wf_set, scale: self.scale };
-                    self.placed = Some(view::spectrum(c, p, &mut self.spectrum_view, &an));
-                    self.drawn.push(Plot::Spectrum);
+                    if let Some(a) = self.placed.get(s.shown.active).filter(|_| s.shown.panes.len() > 1) {
+                        c.fill(Rect { w: 3, ..a.r }, view::ACTIVE);
+                    }
                 }
-                // With no spectrum yet the markers still read.
-                None => {
-                    c.grid(p, 10, 10);
-                    let rows: Vec<_> = self.markers.iter().map(|m| view::reading(m, &self.y_unit, "Hz")).collect();
-                    view::readings(c, p, &rows);
-                }
+                None => c.grid(p, 10, 10),
             }
             view::waiting(c, p, &self.waiting);
             // An error, in a line at the plot's bottom.
@@ -1359,36 +1366,31 @@ fn main() -> io::Result<()> {
         scope: Scope::new(),
         scope_heard: None,
         spectrum: None,
-        curves: Err(String::new()),
+        curves: Vec::new(),
+        marks: Vec::new(),
         units: None,
         waiting: Waiting::default(),
         spectrum_heard: None,
         spectra_lost: 0,
-        spectrum_view: View::default(),
-        markers: Vec::new(),
-        unit: String::new(),
-        meas: String::new(),
+        views: Default::default(),
         side: None,
         watched: Vec::new(),
         lines: Vec::new(),
         line_hits: Vec::new(),
         editing: None,
         auto_rbw: None,
-        averaging: (String::new(), 0.0),
-        scale: None,
         scaling: None,
         read_for: None,
         awaiting: None,
-        y_unit: String::new(),
         stopped: None,
         rejoining: None,
         choosing: Vec::new(),
-        waterfall: view::Waterfall::default(),
-        wf_set: WfSet::default(),
-        placed: None,
+        waterfalls: Default::default(),
+        wf_keys: Default::default(),
+        placed: Vec::new(),
         moved: None,
+        sizing: None,
         sent: 0,
-        range: None,
         tuning: None,
         turned: Instant::now(),
         drawn: Vec::new(),
@@ -1448,25 +1450,26 @@ fn main() -> io::Result<()> {
                     app.drag = None;
                     // The marker goes where it was dropped; the plot shows it
                     // there until the instrument reads it there.
-                    if let Some((n, at, None)) = app.moved {
-                        let time = app.spectrum.as_ref().is_some_and(|s| s.kind & sr835::stream::TIME != 0);
-                        let h = if time { "X" } else { "FREQuency" };
-                        app.send(Cmd::Set(format!("ANALyzer:MARKer{n}:{h} {at}")));
-                        app.moved = Some((n, at, Some(app.sent)));
-                        if let Some(m) = app.markers.iter_mut().find(|m| m.n == n) {
-                            m.at = at;
-                        }
+                    if let Some((i, n, at, None, _)) = app.moved {
+                        let h = if app.pane(i).is_some_and(sr835::convert::record) { "X" } else { "FREQuency" };
+                        app.send(Cmd::Set(format!("DISPlay:ACTive {};:ANALyzer:MARKer{n}:{h} {at}", i + 1)));
+                        app.moved = Some((i, n, at, Some(app.sent), false));
+                    }
+                    if let Some((i, sizes, None, _)) = app.sizing.clone() {
+                        let (a, b) = (sizes[i], sizes[i + 1]);
+                        app.send(Cmd::Set(format!("DISPlay:PANE{}:SIZE {a};:DISPlay:PANE{}:SIZE {b}", i + 1, i + 2)));
+                        app.sizing = Some((i, sizes, Some(app.sent), false));
                     }
                 }
                 Some(Event::Middle(x, y)) => {
                     let z = zoom(d.w, d.h);
-                    let on_spectrum = app.placed.as_ref().is_some_and(|p| p.r.has(x as i32 / z, y as i32 / z));
+                    let plot = app.plot_at(x as i32 / z, y as i32 / z);
                     if let Some(v) = app.view_at(x as i32 / z, y as i32 / z) {
                         v.reset();
                     }
-                    // On the spectrum, the instrument scales itself.
-                    if on_spectrum && app.drawn.contains(&Plot::Spectrum) {
-                        app.send(Cmd::Set("ANALyzer:AUTOscale".into()));
+                    // On a pane, the instrument scales it itself.
+                    if let Some(Plot::Pane(i)) = plot {
+                        app.send(Cmd::Set(format!("DISPlay:ACTive {};:ANALyzer:AUTOscale", i + 1)));
                     }
                 }
                 Some(Event::Click(x, y)) => {
@@ -1495,7 +1498,7 @@ fn main() -> io::Result<()> {
                         let typed = Edit::new(&f.value);
                         app.editing = Some((f, typed));
                     } else if app.split(l.plot).1.is_some_and(|r| r.has(x, y)) {
-                        let meas = app.meas.clone();
+                        let meas = app.meas();
                         if let Some(line) = app.side.as_mut().and_then(|s| s.click(x, y, &meas)) {
                             app.send(Cmd::Set(line));
                         }
@@ -1515,11 +1518,17 @@ fn main() -> io::Result<()> {
                                 app.send(Cmd::Stop);
                             }
                         }
-                    } else if let Some(n) = app.placed.as_ref().filter(|_| app.drawn.contains(&Plot::Spectrum)).and_then(|p| p.marker(x, y, 16)) {
+                    } else if let Some(i) = app.divider(x, y) {
+                        app.sizing = Some((i, app.sizes(), None, false));
+                    } else if let Some((i, n)) = (0..app.placed.len()).filter(|&i| app.drawn.contains(&Plot::Pane(i))).find_map(|i| Some((i, app.placed[i].marker(x, y, 16)?))) {
                         // A press on a marker's triangle drags the marker.
-                        let at = app.markers.iter().find(|m| m.n == n).map_or(0.0, |m| m.at);
-                        app.moved = Some((n, at, None));
+                        let at = app.marks.get(i).and_then(|m| m.iter().find(|m| m.n == n)).map_or(0.0, |m| m.at);
+                        app.moved = Some((i, n, at, None, false));
+                        app.activate(i);
                     } else if let Some(plot) = app.plot_at(x, y) {
+                        if let Plot::Pane(i) = plot {
+                            app.activate(i);
+                        }
                         let z = zoom(d.w, d.h);
                         app.drag = Some(Drag { plot, last: (x * z, y * z), moved: (0, 0), across: None });
                     }
@@ -1582,42 +1591,33 @@ fn main() -> io::Result<()> {
                 app.readings = [None; 2];
             }
             Msg::Analyzer(a, done) => {
-                if app.moved.is_some_and(|(_, _, sent)| sent.is_some_and(|s| done >= s)) {
-                    app.moved = None;
+                if let Some((_, _, _, Some(sent), acked)) = &mut app.moved {
+                    *acked |= done >= *sent;
                 }
-                // Once the analyzer has the frequencies sent, the plot shows
-                // what it made of them, unless the view moved on since.
-                if let Some((_, x)) = app.tuning.filter(|&(s, _)| done >= s) {
-                    if app.spectrum_view.x_set() == Some(x) {
-                        app.spectrum_view.reset_x();
+                if let Some((_, _, Some(sent), acked)) = &mut app.sizing {
+                    *acked |= done >= *sent;
+                }
+                // Once the analyzer has the frequencies or the scale sent,
+                // the plot shows what it made of them, unless the view moved
+                // on since.
+                if let Some((_, i, x)) = app.tuning.filter(|&(s, _, _)| done >= s) {
+                    if app.views[i].x_set() == Some(x) {
+                        app.views[i].reset_x();
                     }
                     app.tuning = None;
                 }
-                // A new measurement or unit starts the waterfall afresh.
-                if (&a.meas, &a.unit) != (&app.meas, &app.unit) {
-                    app.waterfall.clear();
-                }
-                app.markers = a.markers;
-                app.unit = a.unit;
-                app.range = Some(a.range);
-                app.meas = a.meas;
-                app.wf_set = a.waterfall;
-                app.lines = a.lines;
-                app.averaging = a.averaging;
-                // Once the analyzer has the scale sent, the plot shows what
-                // it made of it, unless the view moved on since.
-                if let Some((_, y)) = app.scaling.filter(|&(s, _)| done >= s) {
-                    if app.spectrum_view.y_set() == Some(y) {
-                        app.spectrum_view.reset_y();
+                if let Some((_, i, y)) = app.scaling.filter(|&(s, _, _)| done >= s) {
+                    if app.views[i].y_set() == Some(y) {
+                        app.views[i].reset_y();
                     }
                     app.scaling = None;
                 }
-                app.scale = a.scale;
+                app.lines = a.lines;
                 app.units = Some(a.units);
                 app.convert();
                 if let Some(s) = &app.spectrum {
-                    let have = s.averages;
-                    app.averaged(have);
+                    let (have, kind, n) = (s.averages, s.shown.average_type.clone(), s.shown.averages_set);
+                    app.averaged(have, &kind, n);
                 }
             }
             Msg::Menu(m) => app.side = m.map(side::Side::new),
