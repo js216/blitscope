@@ -14,7 +14,8 @@ X Window System protocol itself.
 ## Building and running
 
     cargo build --release
-    ./target/release/blitscope [-name NAME] [-stream BOTH|SPECTRA|ADC] [HOST | usb]
+    ./target/release/blitscope [-name NAME] \
+        [-stream BOTH|SPECTRA|ADC] [HOST | usb]
 
 HOST is the instrument's name or address on the network, such as
 sr835-00001234.local, and usb picks the SR835 on USB. Without either,
