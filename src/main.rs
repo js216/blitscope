@@ -944,17 +944,15 @@ impl App {
             }
             None => {}
         }
-        // Under: the items spread from the start at the left to the stop at
-        // the right.
+        // Under: the items from the start at the left to the stop at the
+        // right, the same space between each two.
         let below: Vec<&Field> = self.lines.iter().filter_map(|i| if let Item::Below(f) = i { Some(f) } else { None }).collect();
         let y = p.y + p.h - H;
-        for (i, f) in below.iter().enumerate() {
+        let used: i32 = below.iter().map(|f| width(f)).sum();
+        let gap = (p.w - used) / (below.len() as i32 - 1).max(1);
+        let mut x = p.x;
+        for f in &below {
             let w = width(f);
-            let at = match below.len() {
-                1 => 0.0,
-                n => i as f64 / (n - 1) as f64,
-            };
-            let x = p.x + ((p.w - w) as f64 * at) as i32;
             item(c, x, y, f);
             if !f.header.is_empty() {
                 self.line_hits.push((Rect { x, y, w, h: H }, (*f).clone()));
@@ -965,6 +963,7 @@ impl App {
                 c.button(auto, "Auto", false);
                 self.auto_rbw = Some(auto);
             }
+            x += w + gap;
         }
         Rect { y: p.y + H + 4, h: p.h - 2 * H - 8, ..p }
     }
