@@ -934,6 +934,8 @@ pub struct WfSet {
     pub skew: f64,
     pub height: f64,
     pub floor: f64,
+    /// Write the age of the oldest row shown, at the bottom left.
+    pub stamp: bool,
 }
 
 /// The last spectra, newest first, as the waterfall shows them: when each
@@ -1000,6 +1002,16 @@ fn rows(c: &mut Canvas, r: Rect, wf: &Waterfall, set: &WfSet, (first, end): (f64
             }
         }
     }
+    stamp(c, r, wf, set, depth as usize);
+}
+
+/// With the pane's timestamp on, the age of the oldest of the `n` rows
+/// shown, at the bottom left, as the panel writes it.
+fn stamp(c: &mut Canvas, r: Rect, wf: &Waterfall, set: &WfSet, n: usize) {
+    if let Some(row) = wf.rows.iter().take(n).last().filter(|_| set.stamp) {
+        let age = eng(row.0.elapsed().as_secs_f64(), "s");
+        c.text(r.x + 3, r.y + r.h - 17, 2, &format!("\u{2212}{}", age.trim().trim_start_matches('+')), TEXT);
+    }
 }
 
 /// The last spectra in perspective, each a line colored by its level: the
@@ -1046,6 +1058,7 @@ fn perspective(c: &mut Canvas, r: Rect, wf: &Waterfall, set: &WfSet, (first, end
             last = Some(y);
         }
     }
+    stamp(c, r, wf, set, n);
 }
 
 /// What FFT mode's plot shows: the newest spectrum and the spectra lost;
@@ -1156,7 +1169,7 @@ pub fn pane(c: &mut Canvas, r: Rect, view: &mut View, an: &Analyzed) -> Placed {
     view.drawn(r, c.phys(r));
     let mut placed = Placed { r, first, end, marks: Vec::new() };
     let [depth, traces_3d, skew, height, floor] = pane.waterfall;
-    let set = WfSet { depth: depth as usize, traces: traces_3d as usize, skew, height: height / 100.0, floor: floor / 100.0 };
+    let set = WfSet { depth: depth as usize, traces: traces_3d as usize, skew, height: height / 100.0, floor: floor / 100.0, stamp: pane.stamp };
     match pane.kind {
         PaneType::Waterfall => {
             rows(c, r, wf, &set, (first, end), scale);

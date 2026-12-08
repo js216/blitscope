@@ -244,7 +244,7 @@ fn shown(c: &Curves, p: &Pane) -> std::ops::Range<usize> {
         return 0..n;
     }
     let (lo, hi) = p.x_shown;
-    let first = (0..n).find(|&k| c.x(k) >= lo).unwrap_or(n);
+    let first = (0..n).find(|&k| c.x(k) >= lo).unwrap_or(n).max(p.first.min(n));
     let end = (first..n).find(|&k| c.x(k) > hi).unwrap_or(n);
     first..end
 }

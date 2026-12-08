@@ -8,8 +8,7 @@
 use crate::edit::Edit;
 use crate::view::{Canvas, DIM, Rect, TEXT, eng};
 use crate::x11::Key;
-use sr835::menu::{Kind, Page, Tile};
-use sr835::stream::PaneType;
+use sr835::menu::{Cond, Kind, Page, Tile};
 use std::collections::HashMap;
 
 const TILE: u32 = 0x22_22_22;
@@ -34,8 +33,8 @@ pub struct Side {
     open: Option<Open>,
     /// Where the last frame put each thing a click acts on.
     hits: Vec<(Rect, Hit)>,
-    /// The panes the plot shows, as the panel's pages follow them.
-    pub panes: Vec<PaneType>,
+    /// The active pane's number, for which `@` stands.
+    pub active: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -48,10 +47,6 @@ enum Hit {
     Cancel,
 }
 
-/// The marker's number in place of #.
-fn numbered(s: &str, n: u8) -> String {
-    s.replace('#', &n.to_string())
-}
 
 /// A number in its unit: engineering notation for the units that take a
 /// prefix, the plain number otherwise.
@@ -70,7 +65,18 @@ fn number(a: &str, unit: &str) -> String {
 impl Side {
     pub fn new(pages: Vec<Page>) -> Side {
         let first = pages.first().map_or(String::new(), |p| p.id.clone());
-        Side { pages, shown: true, page: (first, 1), trail: Vec::new(), values: HashMap::new(), open: None, hits: Vec::new(), panes: Vec::new() }
+        Side { pages, shown: true, page: (first, 1), trail: Vec::new(), values: HashMap::new(), open: None, hits: Vec::new(), active: 1 }
+    }
+
+    /// `s` with the page's marker or pane number in place of #, and the
+    /// active pane's in place of @.
+    fn numbered(&self, s: &str) -> String {
+        s.replace('#', &self.page.1.to_string()).replace('@', &self.active.to_string())
+    }
+
+    /// Whether condition `c` holds, as far as the answers read tell.
+    fn holds(&self, c: &Cond) -> bool {
+        self.values.get(&self.numbered(&c.header)).is_some_and(|a| c.holds(a))
     }
 
     /// Shows page `id` for pane or marker `n`, one step down from the
@@ -103,27 +109,26 @@ impl Side {
         self.pages.iter().find(|p| p.id == self.page.0)
     }
 
-    /// The page's tiles shown for the measurement `meas`.
-    fn tiles(&self, meas: &str) -> Vec<&Tile> {
-        // As on the panel, the pages of panes not shown are not offered.
-        let shown = |t: &&Tile| match t {
-            Tile::Setting { meas: m, .. } => m.is_empty() || m.iter().any(|m| m == meas),
-            Tile::Link { target, marker: Some(m), .. } if target == "Pane" => usize::from(*m) <= self.panes.len(),
-            _ => true,
-        };
+    /// The page's tiles the panel shows: those whose conditions hold, the
+    /// ones that limit a choice aside.
+    fn tiles(&self) -> Vec<&(Tile, Vec<Cond>)> {
+        let shown = |t: &&(Tile, Vec<Cond>)| t.1.iter().all(|c| c.only.is_some() || self.holds(c));
         self.page().map_or(Vec::new(), |p| p.tiles.iter().filter(shown).collect())
     }
 
-    /// The headers whose values the page shows, to be asked for.
-    pub fn headers(&self, meas: &str) -> Vec<String> {
-        let n = self.page.1;
-        self.tiles(meas)
-            .into_iter()
-            .filter_map(|t| match t {
-                Tile::Setting { header, .. } | Tile::Value { header, .. } => Some(numbered(header, n)),
-                _ => None,
-            })
-            .collect()
+    /// The headers whose values the page shows or its conditions test, to
+    /// be asked for.
+    pub fn headers(&self) -> Vec<String> {
+        let mut h: Vec<String> = Vec::new();
+        for (t, when) in self.page().map_or(&[][..], |p| &p.tiles[..]) {
+            if let Tile::Setting { header, .. } | Tile::Value { header, .. } = t {
+                h.push(self.numbered(header));
+            }
+            h.extend(when.iter().map(|c| self.numbered(&c.header)));
+        }
+        let mut seen = std::collections::HashSet::new();
+        h.retain(|x| seen.insert(x.clone()));
+        h
     }
 
     pub fn answered(&mut self, values: Vec<(String, String)>) {
@@ -132,8 +137,7 @@ impl Side {
 
     /// The tile's value as the panel shows it.
     fn value(&self, t: &Tile) -> String {
-        let n = self.page.1;
-        let a = |h: &str| self.values.get(&numbered(h, n)).map(|s| s.trim().to_string());
+        let a = |h: &str| self.values.get(&self.numbered(h)).map(|s| s.trim().to_string());
         match t {
             Tile::Setting { header, kind, .. } => {
                 let Some(a) = a(header) else { return String::new() };
@@ -149,11 +153,10 @@ impl Side {
         }
     }
 
-    pub fn draw(&mut self, c: &mut Canvas, r: Rect, meas: &str) {
+    pub fn draw(&mut self, c: &mut Canvas, r: Rect) {
         self.hits.clear();
         c.fill(r, 0x11_11_11);
-        let n = self.page.1;
-        let title = self.page().map_or("Menu".into(), |p| numbered(&p.title, n));
+        let title = self.page().map_or("Menu".into(), |p| self.numbered(&p.title));
         let head = Rect { h: HEAD_H, ..r };
         c.text(r.x + 8, r.y + 8, 2, &title, TEXT);
         self.hits.push((Rect { w: r.w - 48, ..head }, Hit::Title));
@@ -187,13 +190,13 @@ impl Side {
             None => {
                 let w = (r.w - 12) / 2;
                 let tiles: Vec<(String, String, bool)> = self
-                    .tiles(meas)
+                    .tiles()
                     .into_iter()
-                    .map(|t| match t {
-                        Tile::Link { title, .. } => (format!("{} >", numbered(title, n)), String::new(), true),
-                        Tile::Action { title, .. } => (numbered(title, n), String::new(), true),
+                    .map(|(t, _)| match t {
+                        Tile::Link { title, .. } => (format!("{} >", self.numbered(title)), String::new(), true),
+                        Tile::Action { title, .. } => (self.numbered(title), String::new(), true),
                         Tile::Settings => ("Settings".into(), "on the panel".into(), false),
-                        t => (numbered(t.title(), n), self.value(t), false),
+                        t => (self.numbered(t.title()), self.value(t), false),
                     })
                     .collect();
                 for (i, (title, value, centered)) in tiles.iter().enumerate() {
@@ -212,7 +215,7 @@ impl Side {
     }
 
     /// A click at `x, y`: the command line it sends, if any.
-    pub fn click(&mut self, x: i32, y: i32, meas: &str) -> Option<String> {
+    pub fn click(&mut self, x: i32, y: i32) -> Option<String> {
         let (_, hit) = *self.hits.iter().find(|(r, _)| r.has(x, y))?;
         let n = self.page.1;
         match hit {
@@ -229,27 +232,29 @@ impl Side {
                 return Some(self.sets(header, choices[i].0.clone()));
             }
             Hit::Tile(i) => {
-                let t = self.tiles(meas).get(i).map(|&t| t.clone())?;
+                let (t, when) = self.tiles().get(i).map(|&t| t.clone())?;
+                // A choice offers only the tokens a condition that holds
+                // lists.
+                let only: Option<Vec<String>> = when.iter().filter(|c| c.only.is_some() && self.holds(c)).find_map(|c| c.only.clone());
                 match t {
-                    Tile::Link { target, marker, .. } => {
+                    Tile::Link { target, number, .. } => {
                         self.trail.push(self.page.clone());
-                        self.page = (target.clone(), marker.unwrap_or(n));
+                        self.page = (target.clone(), number.unwrap_or(n));
                         // A pane's page acts on the active pane, which the
                         // panel makes the pane opened.
                         if target == "Pane" {
                             return Some(format!("DISPlay:ACTive {}", self.page.1));
                         }
                     }
-                    Tile::Action { line, .. } => return Some(numbered(&line, n)),
+                    Tile::Action { line, .. } => return Some(self.numbered(&line)),
                     Tile::Settings => {}
-                    Tile::Setting { header, kind, title, .. } => {
-                        // A waterfall or a 3-D view shows one input, as the
-                        // panel offers it.
-                        let one = header == "DISPlay:PANE#:INPut" && self.panes.get(usize::from(n) - 1).is_some_and(|&k| k != PaneType::Curve);
-                        let header = numbered(&header, n);
+                    Tile::Setting { header, kind, title } => {
+                        let header = self.numbered(&header);
                         match kind {
                             Kind::Choice(mut choices) => {
-                                choices.retain(|(t, _)| !(one && t == "AB"));
+                                if let Some(only) = &only {
+                                    choices.retain(|(t, _)| only.iter().any(|o| o.eq_ignore_ascii_case(t)));
+                                }
                                 self.open = Some(Open::Choice { header, choices });
                             }
                             Kind::Switch => {
@@ -262,7 +267,7 @@ impl Side {
                             Kind::Text => self.entry(header, &title, String::new(), true),
                         }
                     }
-                    Tile::Value { header, unit, entered: true, title } => self.entry(numbered(&header, n), &title, unit, false),
+                    Tile::Value { header, unit, entered: true, title } => self.entry(self.numbered(&header), &title, unit, false),
                     Tile::Value { .. } => {}
                 }
             }
@@ -272,7 +277,7 @@ impl Side {
 
     fn entry(&mut self, header: String, title: &str, unit: String, quoted: bool) {
         let text = self.values.get(&header).map_or(Edit::default(), |v| Edit::new(v.trim().trim_matches('"')));
-        self.open = Some(Open::Entry { header, title: numbered(title, self.page.1), unit, text, quoted });
+        self.open = Some(Open::Entry { header, title: self.numbered(title), unit, text, quoted });
     }
 
     fn enter(&mut self) -> Option<String> {

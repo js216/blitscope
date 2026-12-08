@@ -120,22 +120,30 @@ pub struct Pane {
     /// The bottom and top of the pane's scale in its y unit, as the plot
     /// last laid it out; none before it has, for the settings in force.
     pub scale: Option<(f64, f64)>,
-    /// The waterfall's settings, the same in every pane:
-    /// `ANALyzer:WATerfall:DEPTh`, `:ZRANge`, `:SKEW`, `:HEIGht` and
-    /// `:BASeline`.
+    /// The pane's waterfall settings: `DISPlay:PANE<p>:WATerfall:DEPTh`,
+    /// `:ZRANge`, `:SKEW`, `:HEIGht` and `:BASeline`.
     pub waterfall: [f64; 5],
+    /// `DISPlay:PANE<p>:WATerfall:STAMp`: the waterfall writes the age of
+    /// its oldest row.
+    pub stamp: bool,
     /// The pane's eight markers' settings.
     pub markers: [MarkerSet; 8],
     /// The marker offset point, x and y.
     pub offset: (f64, f64),
-    /// The tokens of ANALyzer:MEASure, :DISPlay, :SPECtrum:PART and :UNIT.
+    /// The first point of the arrays a marker's search takes: past the
+    /// window's lobe about 0 Hz, which holds the inputs' offset.
+    pub first: usize,
+    /// The pane's title as the plot writes it; empty for none.
+    pub title: String,
+    /// The tokens of DISPlay:PANE<p>:MEASure, :DISPlay, :SPECtrum:PART and
+    /// :UNIT.
     pub meas: String,
     pub display: String,
     pub part: String,
     pub unit: String,
     /// The y unit as the plot writes it, such as dBV.
     pub y_unit: String,
-    /// The tokens of ANALyzer:YAXis and :XAXis.
+    /// The tokens of DISPlay:PANE<p>:YAXis and :XAXis.
     pub y_axis: String,
     pub x_axis: String,
     /// The x unit over frequencies as the plot writes it, such as Hz.
@@ -219,7 +227,7 @@ impl Words<'_> {
 
     fn pane(&mut self) -> Option<Pane> {
         let kind = [PaneType::Curve, PaneType::Waterfall, PaneType::Perspective].get(self.u32()? as usize).copied()?;
-        let [x_per_hz, lo, hi, size, top, bottom, w0, w1, w2, w3, w4] = <[f64; 11]>::try_from(self.f64s(11)?).ok()?;
+        let [x_per_hz, lo, hi, size, top, bottom, w0, w1, w2, w3, w4, stamp] = <[f64; 12]>::try_from(self.f64s(12)?).ok()?;
         let mut t = Vec::new();
         for _ in 0..10 {
             t.push(self.text()?);
@@ -232,8 +240,9 @@ impl Words<'_> {
             *m = MarkerSet { on: b & 1 != 0, track: b & 2 != 0, width: field(2, 2), source: field(4, 2), seek: field(6, 2), band: field(8, 2), relative: field(12, 4), frequency, x };
         }
         let offset = (self.f64()?, self.f64()?);
+        let (first, title) = (self.u32()? as usize, self.text()?);
         let scale = (top.is_finite() && bottom.is_finite()).then_some((bottom, top));
-        Some(Pane { kind, x_per_hz, x_shown: (lo, hi), size, scale, waterfall: [w0, w1, w2, w3, w4], markers, offset, meas, display, part, unit, y_unit, y_axis, x_axis, x_unit, message, inputs })
+        Some(Pane { kind, x_per_hz, x_shown: (lo, hi), size, scale, waterfall: [w0, w1, w2, w3, w4], stamp: stamp != 0.0, markers, offset, first, title, meas, display, part, unit, y_unit, y_axis, x_axis, x_unit, message, inputs })
     }
 
     fn f64s(&mut self, n: usize) -> Option<Vec<f64>> {

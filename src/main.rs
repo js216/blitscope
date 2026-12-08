@@ -806,11 +806,6 @@ impl App {
         self.spectrum.as_ref()?.shown.panes.get(i)
     }
 
-    /// The active pane's measurement, which the sidebar's pages follow.
-    fn meas(&self) -> String {
-        self.spectrum.as_ref().and_then(|s| s.shown.panes.get(s.shown.active)).map_or(String::new(), |p| p.meas.clone())
-    }
-
     /// The panes' sizes: as a divider dragged leaves them, until the
     /// instrument has them.
     fn sizes(&self) -> Vec<f64> {
@@ -896,7 +891,7 @@ impl App {
         let v = |y: f32| if log { 10f64.powf(y as f64) } else { y as f64 };
         let (bottom, top) = (v(lo), v(hi));
         let before = p.scale;
-        self.send(Cmd::Set(format!("DISPlay:ACTive {};:ANALyzer:SCALe:TOP {top:.6e};:ANALyzer:SCALe:BOTTom {bottom:.6e}", i + 1)));
+        self.send(Cmd::Set(format!("DISPlay:PANE{0}:SCALe:TOP {top:.6e};:DISPlay:PANE{0}:SCALe:BOTTom {bottom:.6e}", i + 1)));
         self.scaling = Some((self.sent, i, (lo, hi), before, false));
     }
 
@@ -1041,7 +1036,7 @@ impl App {
     /// Tells the control thread the headers the sidebar shows, when they
     /// change.
     fn watch(&mut self) {
-        let h = self.side.as_ref().filter(|s| s.shown && self.mode == "FFT").map_or(Vec::new(), |s| s.headers(&self.meas()));
+        let h = self.side.as_ref().filter(|s| s.shown && self.mode == "FFT").map_or(Vec::new(), |s| s.headers());
         if h != self.watched {
             self.watched = h.clone();
             self.send(Cmd::Watch(h));
@@ -1289,11 +1284,10 @@ impl App {
         let (p, side, menu) = self.split(l.plot);
         let p = self.lines(c, p, menu.map_or(0, |m| m.w + 8));
         if let Some(r) = side {
-            let meas = self.meas();
-            let panes = self.spectrum.as_ref().map_or(Vec::new(), |s| s.shown.panes.iter().map(|p| p.kind).collect());
+            let active = self.spectrum.as_ref().map_or(1, |s| s.shown.active as u8 + 1);
             let side = self.side.as_mut().expect("split found it");
-            side.panes = panes;
-            side.draw(c, r, &meas);
+            side.active = active;
+            side.draw(c, r);
         }
         // The panel's menu button: three bars.
         if let Some(b) = menu {
@@ -1327,6 +1321,9 @@ impl App {
                         let an = Analyzed { s, pane, curves, readings: &marks, wf: &self.waterfalls[i] };
                         self.placed.push(view::pane(c, r, &mut self.views[i], &an));
                         self.drawn.push(Plot::Pane(i));
+                        // The pane's title, dim on a pane not active.
+                        let lit = i == s.shown.active || s.shown.panes.len() == 1;
+                        c.text(r.x + 60, r.y + 6, 2, &pane.title, if lit { view::TEXT } else { view::DIM });
                     }
                     if let Some(&view::Placed { r, .. }) = self.placed.get(s.shown.active).filter(|_| s.shown.panes.len() > 1) {
                         for edge in [Rect { h: 2, ..r }, Rect { y: r.y + r.h - 2, h: 2, ..r }, Rect { w: 2, ..r }, Rect { x: r.x + r.w - 2, w: 2, ..r }] {
@@ -1519,7 +1516,7 @@ fn main() -> io::Result<()> {
                     // there until the instrument reads it there.
                     if let Some((i, n, at, None, _)) = app.moved {
                         let h = if app.pane(i).is_some_and(sr835::convert::record) { "X" } else { "FREQuency" };
-                        app.send(Cmd::Set(format!("DISPlay:ACTive {};:ANALyzer:MARKer{n}:{h} {at}", i + 1)));
+                        app.send(Cmd::Set(format!("DISPlay:PANE{}:MARKer{n}:{h} {at}", i + 1)));
                         app.moved = Some((i, n, at, Some(app.sent), false));
                     }
                     if let Some((i, sizes, None, _)) = app.sizing.clone() {
@@ -1539,7 +1536,7 @@ fn main() -> io::Result<()> {
                     }
                     // On a pane, the instrument scales it itself.
                     if let Some(Plot::Pane(i)) = plot {
-                        app.send(Cmd::Set(format!("DISPlay:ACTive {};:ANALyzer:AUTOscale", i + 1)));
+                        app.send(Cmd::Set(format!("DISPlay:PANE{}:AUTOscale", i + 1)));
                     }
                 }
                 Some(Event::Click(x, y)) => {
@@ -1568,8 +1565,7 @@ fn main() -> io::Result<()> {
                         let typed = Edit::new(&f.value);
                         app.editing = Some((f, typed));
                     } else if app.split(l.plot).1.is_some_and(|r| r.has(x, y)) {
-                        let meas = app.meas();
-                        if let Some(line) = app.side.as_mut().and_then(|s| s.click(x, y, &meas)) {
+                        if let Some(line) = app.side.as_mut().and_then(|s| s.click(x, y)) {
                             app.send(Cmd::Set(line));
                         }
                     } else if app.split(l.plot).2.is_some_and(|b| b.has(x, y)) {
