@@ -23,7 +23,7 @@ pub const ACTIVE: u32 = 0x96_96_96;
 pub const GRID: u32 = 0x37_37_37;
 pub const BAD: u32 = 0xF8_51_49;
 pub const MARK: u32 = 0xD2_99_22;
-pub const TRACES: [u32; 4] = [0x5A_96_FF, 0x46_E6_8C, 0xAA_6E_E6, 0xD2_99_22];
+pub const TRACES: [u32; 2] = [0x5A_96_FF, 0x46_E6_8C];
 
 #[derive(Clone, Copy)]
 pub struct Rect {
@@ -1124,6 +1124,21 @@ pub fn stack(whole: Rect, sizes: &[f64]) -> Vec<Rect> {
 /// One pane of the analyzer's plot as the instrument draws it: a curve
 /// with its markers and their readings at its top right, a waterfall, or
 /// a 3-D view.
+/// A measurement of both inputs together, the panel's amber.
+const BOTH: u32 = 0xF0_BE_3C;
+
+/// The colours of a pane's curves: each input's own in every pane, A's
+/// and B's as the lock-in's demodulators, and amber for a measurement of
+/// both inputs together.
+fn curve_colors(p: &Pane) -> [u32; 2] {
+    match p.inputs.as_str() {
+        "A" => [TRACES[0]; 2],
+        "B" => [TRACES[1]; 2],
+        "AB" => TRACES,
+        _ => [BOTH; 2],
+    }
+}
+
 pub fn pane(c: &mut Canvas, r: Rect, view: &mut View, an: &Analyzed) -> Placed {
     let Analyzed { s, pane, curves, readings: marks, wf } = *an;
     let log_y = log_y(pane);
@@ -1183,7 +1198,8 @@ pub fn pane(c: &mut Canvas, r: Rect, view: &mut View, an: &Analyzed) -> Placed {
     }
     // A column for each screen pixel across the plot.
     let w = inside(c.phys(r));
-    for (t, &color) in traces.iter().zip(&TRACES) {
+    let colors = curve_colors(pane);
+    for (t, &color) in traces.iter().zip(&colors) {
         // Each column's lowest and highest of the points under it, or of
         // the one it lies on.
         let (mut lows, mut highs) = (vec![f32::NAN; w], vec![f32::NAN; w]);
@@ -1208,7 +1224,7 @@ pub fn pane(c: &mut Canvas, r: Rect, view: &mut View, an: &Analyzed) -> Placed {
         if (first..end).contains(&m.at) && (0.0..points as f64).contains(&i) {
             let x = r.x + 1 + ((m.at - first) / (end - first) * inside(r) as f64) as i32;
             let y = to_yf(r, scale, traces[m.curve][i as usize]) as i32;
-            triangle(c, x, y, m.n, TRACES[m.curve]);
+            triangle(c, x, y, m.n, colors[m.curve.min(1)]);
             placed.marks.push((m.n, x, y));
         }
         table.push(reading(m, pane.markers[m.n - 1].relative, &pane.y_unit, x_unit, per));
