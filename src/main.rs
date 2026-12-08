@@ -99,7 +99,9 @@ enum Msg {
     /// What the analyzer shows: its markers that are on, the unit, the
     /// frequencies from start to stop; and how many commands the control
     /// thread had handled when it read them.
-    Analyzer(Analyzer, u64),
+    /// What the analyzer shows, the commands done, and whether the
+    /// instrument refused any.
+    Analyzer(Analyzer, u64, bool),
     /// FFT mode's menu; none in lock-in mode.
     Menu(Option<Vec<sr835::menu::Page>>),
     /// The headers the sidebar shows and their answers.
@@ -478,15 +480,20 @@ impl Control {
     fn analyzer(&mut self) {
         let Some(dev) = self.dev.as_mut().filter(|_| self.mode == "FFT") else { return };
         let read = |dev: &mut Sr835| -> io::Result<Analyzer> { Ok(Analyzer { lines: dev.lines()?, units: dev.units()? }) };
-        match read(dev) {
-            Ok(a) => _ = self.out.send(Msg::Analyzer(a, self.done)),
-            Err(e) if e.kind() == ErrorKind::TimedOut => self.say(e.to_string(), false),
+        let a = match read(dev) {
+            Ok(a) => Some(a),
+            Err(e) if e.kind() == ErrorKind::TimedOut => (self.say(e.to_string(), false), None).1,
             Err(e) => return self.lost(e),
+        };
+        let refused = match self.errors() {
+            Ok(e) => e,
+            Err(e) => return self.lost(e),
+        };
+        if let Some(a) = a {
+            let _ = self.out.send(Msg::Analyzer(a, self.done, !refused.is_empty()));
         }
-        match self.errors() {
-            Ok(e) if e.is_empty() => {}
-            Ok(e) => self.say(e.join("; "), false),
-            Err(e) => self.lost(e),
+        if !refused.is_empty() {
+            self.say(refused.join("; "), false);
         }
     }
 
@@ -689,9 +696,10 @@ struct App {
     editing: Option<(Field, Edit)>,
     /// Where the RBW's Auto key was drawn while the RBW is edited.
     auto_rbw: Option<Rect>,
-    /// The command that last sent a pane's y range, the pane, and the
-    /// range.
-    scaling: Option<(u64, usize, (f32, f32))>,
+    /// The command that last sent a pane's y range, the pane, the range,
+    /// the pane's scale before, and whether the instrument has done the
+    /// command.
+    scaling: Option<(u64, usize, (f32, f32), Option<(f64, f64)>, bool)>,
     /// The settings' serial of the spectra the analyzer was last read for.
     read_for: Option<u32>,
     /// After new frequencies are sent, the serial of the spectra before
@@ -708,6 +716,8 @@ struct App {
     /// FFT mode's sidebar, and the headers it last asked to be watched.
     side: Option<side::Side>,
     watched: Vec<String>,
+    /// Each pane's scale as the instrument last laid it out.
+    laid: [Option<(f64, f64)>; 3],
     /// Each pane's waterfall, and what it shows, which starts it afresh
     /// when it changes.
     waterfalls: [view::Waterfall; 3],
@@ -724,9 +734,10 @@ struct App {
     /// The commands sent.
     sent: u64,
     /// The command that last sent the analyzer new frequencies, the pane
-    /// zoomed and its view's range then, until the analyzer has them; and
-    /// when the wheel last turned.
-    tuning: Option<(u64, usize, (f64, f64))>,
+    /// zoomed, its view's range then, the settings' serial before, and
+    /// whether the instrument has done the command; and when the wheel
+    /// last turned.
+    tuning: Option<(u64, usize, (f64, f64), u32, bool)>,
     turned: Instant,
     /// The plots the last frame showed.
     drawn: Vec<Plot>,
@@ -803,6 +814,30 @@ impl App {
         }
     }
 
+    /// Lets the views show the frequencies and the scale the analyzer has,
+    /// once it has done the commands that sent them: when the spectrum
+    /// shows the change, or at once where it refused them.
+    fn settled(&mut self, refused: bool) {
+        let Some(s) = &self.spectrum else { return };
+        if let Some((_, i, x, serial, true)) = self.tuning {
+            // New frequencies step the settings' serial.
+            if refused || s.shown.settings != serial {
+                if self.views[i].x_set() == Some(x) {
+                    self.views[i].reset_x();
+                }
+                self.tuning = None;
+            }
+        }
+        if let Some((_, i, y, before, true)) = self.scaling {
+            if refused || s.shown.panes.get(i).is_some_and(|p| p.scale != before) {
+                if self.views[i].y_set() == Some(y) {
+                    self.views[i].reset_y();
+                }
+                self.scaling = None;
+            }
+        }
+    }
+
     /// Makes pane `i` the active one, as a touch on it does on the panel.
     fn activate(&mut self, i: usize) {
         let Some(s) = self.spectrum.as_mut().filter(|s| s.shown.active != i) else { return };
@@ -826,7 +861,7 @@ impl App {
         let Some((i, (lo, hi))) = (0..3).find_map(|i| Some((i, self.views[i].x_set()?))) else { return };
         let Some(p) = self.pane(i) else { return };
         let shown = p.x_shown;
-        let waiting = self.tuning.is_some_and(|(_, _, x)| x == (lo, hi));
+        let waiting = self.tuning.is_some_and(|t| t.2 == (lo, hi));
         if sr835::convert::record(p) || waiting || self.drag.is_some() || self.turned.elapsed() < Duration::from_millis(300) || shown == (lo, hi) {
             return;
         }
@@ -835,8 +870,9 @@ impl App {
         let (start, stop) = (format!("ANALyzer:STARt {lo:.6}"), format!("ANALyzer:STOP {hi:.6}"));
         let line = if lo >= shown.1 { format!("{stop};:{start}") } else { format!("{start};:{stop}") };
         self.send(Cmd::Set(line));
-        self.tuning = Some((self.sent, i, (lo, hi)));
-        self.awaiting = self.spectrum.as_ref().map(|s| s.shown.settings);
+        let serial = self.spectrum.as_ref().map_or(0, |s| s.shown.settings);
+        self.tuning = Some((self.sent, i, (lo, hi), serial, false));
+        self.awaiting = Some(serial);
     }
 
     /// Sends the instrument the y range the wheel or a drag left on a pane,
@@ -846,14 +882,15 @@ impl App {
         let Some((i, (lo, hi))) = (0..3).find_map(|i| Some((i, self.views[i].y_set()?))) else { return };
         let Some(p) = self.pane(i) else { return };
         let log = sr835::convert::log_y(p);
-        let waiting = self.scaling.is_some_and(|(_, _, y)| y == (lo, hi));
+        let waiting = self.scaling.is_some_and(|t| t.2 == (lo, hi));
         if p.scale.is_none() || self.awaiting.is_some() || waiting || self.drag.is_some() || self.turned.elapsed() < Duration::from_millis(300) {
             return;
         }
         let v = |y: f32| if log { 10f64.powf(y as f64) } else { y as f64 };
         let (bottom, top) = (v(lo), v(hi));
+        let before = p.scale;
         self.send(Cmd::Set(format!("DISPlay:ACTive {};:ANALyzer:SCALe:TOP {top:.6e};:ANALyzer:SCALe:BOTTom {bottom:.6e}", i + 1)));
-        self.scaling = Some((self.sent, i, (lo, hi)));
+        self.scaling = Some((self.sent, i, (lo, hi), before, false));
     }
 
     /// Puts back the stream settings and lets go of the instrument.
@@ -861,6 +898,7 @@ impl App {
         self.link = None;
         self.source = None;
         self.readings = [None; 2];
+        self.laid = [None; 3];
         self.lines.clear();
         self.side = None;
         self.mode.clear();
@@ -1164,7 +1202,18 @@ impl App {
                     if self.read_for.replace(settings) != Some(settings) {
                         self.send(Cmd::Reread);
                     }
+                    // Until the instrument has laid a pane out for new
+                    // settings, it shows the scale it last laid out, and so
+                    // does blitscope.
+                    let mut s = s;
+                    for (p, laid) in s.shown.panes.iter_mut().zip(&mut self.laid) {
+                        match p.scale {
+                            Some(sc) => *laid = Some(sc),
+                            None => p.scale = *laid,
+                        }
+                    }
                     self.spectrum = Some(s);
+                    self.settled(false);
                     self.convert();
                     if let Some(s) = &self.spectrum {
                         for ((p, c), wf) in s.shown.panes.iter().zip(&self.curves).zip(&mut self.waterfalls) {
@@ -1384,6 +1433,7 @@ fn main() -> io::Result<()> {
         stopped: None,
         rejoining: None,
         choosing: Vec::new(),
+        laid: [None; 3],
         waterfalls: Default::default(),
         wf_keys: Default::default(),
         placed: Vec::new(),
@@ -1589,27 +1639,24 @@ fn main() -> io::Result<()> {
                 app.mode = m;
                 app.readings = [None; 2];
             }
-            Msg::Analyzer(a, done) => {
+            Msg::Analyzer(a, done, refused) => {
                 if let Some((_, _, _, Some(sent), acked)) = &mut app.moved {
                     *acked |= done >= *sent;
                 }
                 if let Some((_, _, Some(sent), acked)) = &mut app.sizing {
                     *acked |= done >= *sent;
                 }
-                // Once the analyzer has the frequencies or the scale sent,
-                // the plot shows what it made of them, unless the view moved
-                // on since.
-                if let Some((_, i, x)) = app.tuning.filter(|&(s, _, _)| done >= s) {
-                    if app.views[i].x_set() == Some(x) {
-                        app.views[i].reset_x();
-                    }
-                    app.tuning = None;
+                // The frequencies or the scale sent are shown as the view has
+                // them until a spectrum shows what the analyzer made of them;
+                // refused, at once as the analyzer has them.
+                if let Some(t) = &mut app.tuning {
+                    t.4 |= done >= t.0;
                 }
-                if let Some((_, i, y)) = app.scaling.filter(|&(s, _, _)| done >= s) {
-                    if app.views[i].y_set() == Some(y) {
-                        app.views[i].reset_y();
-                    }
-                    app.scaling = None;
+                if let Some(t) = &mut app.scaling {
+                    t.4 |= done >= t.0;
+                }
+                if refused {
+                    app.settled(true);
                 }
                 app.lines = a.lines;
                 app.units = Some(a.units);
