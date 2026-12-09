@@ -19,7 +19,7 @@ use sr835::{Reading, Sr835};
 use std::io::{self, ErrorKind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use view::{ADC_RATE, Analyzed, BACK, BAD, CAPTION, Canvas, DIM, WHITE, YELLOW, Rect, Scope, TEXT, Trace, View, eng};
@@ -66,9 +66,8 @@ fn panes(source: &str) -> [bool; 4] {
 
 enum Cmd {
     Connect(Link),
-    /// Makes the link again after the instrument closed it, as it does
-    /// when its mode changes.
-    Rejoin,
+    /// The stream of connection `link_no` ended, and why.
+    Gone(u64, io::Error),
     Disconnect,
     Source(&'static str),
     Rate(i32),
@@ -99,8 +98,13 @@ enum Msg {
     /// The bits a second that come in on the link, overhead and all; none
     /// while no stream is read.
     Wire(Option<f64>),
-    /// The stream ended, why, and whether the instrument refused it.
-    StreamGone(String, bool),
+    /// The stream of connection `link_no` ended, and why.
+    StreamGone(u64, io::Error),
+    /// The link was lost at a time of day, why, whether it is being made
+    /// again, and whether it had been made at all.
+    Lost(String, String, bool, bool),
+    /// The link lost was made again, at a time of day.
+    Back(String),
     /// The instrument refused the source picked.
     Refused,
     /// The instrument's mode, as SYSTem:MODE? names it.
@@ -152,7 +156,44 @@ struct Control {
     done: u64,
     /// The headers the sidebar shows.
     watch: Vec<String>,
+    /// The connection's number, which a stream's end names: one that ends
+    /// after the next connection was made has nothing left to end.
+    link_no: u64,
+    /// While a link lost is made again: when the next try is due, and the
+    /// wait after it if it fails.
+    retry: Option<(Instant, Duration)>,
     out: Sender<Msg>,
+}
+
+/// The first wait before a lost link is made again, and the longest, to
+/// which it doubles while the link stays down.
+const RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(8));
+/// The wait while all of the instrument's connections are in use: one may
+/// come free.
+const BUSY: Duration = Duration::from_secs(10);
+
+/// The wait before the next try to make a link that ended with `e`:
+/// `usual`, longer while all of the instrument's connections are in use,
+/// none when it refused the stream as too fast for TCP.
+fn wait(e: &io::Error, usual: Duration) -> Option<Duration> {
+    match e.kind() {
+        ErrorKind::PermissionDenied => None,
+        ErrorKind::ResourceBusy => Some(BUSY),
+        _ => Some(usual),
+    }
+}
+
+/// The time of day `ago` before now, hh:mm:ss, local.
+fn clock(ago: Duration) -> String {
+    let t = (std::time::SystemTime::now() - ago).duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    // struct tm starts with tm_sec, tm_min, tm_hour; 64 bytes hold it.
+    let mut tm = [0i32; 16];
+    unsafe { localtime_r(&t, tm.as_mut_ptr()) };
+    format!("{:02}:{:02}:{:02}", tm[2], tm[1], tm[0])
+}
+
+unsafe extern "C" {
+    fn localtime_r(t: *const i64, tm: *mut i32) -> *mut i32;
 }
 
 impl Control {
@@ -216,7 +257,7 @@ impl Control {
 
     fn start_reader(&mut self, mut stream: Stream) {
         let stop = Arc::new(AtomicBool::new(false));
-        let (out, flag) = (self.out.clone(), stop.clone());
+        let (out, flag, link_no) = (self.out.clone(), stop.clone(), self.link_no);
         let thread = thread::spawn(move || {
             let mut counted = (Instant::now(), stream.wire_bits().unwrap_or(0));
             while !flag.load(Ordering::Relaxed) {
@@ -238,11 +279,11 @@ impl Control {
                     // A stream stopped on purpose ends without a word.
                     Err(_) if flag.load(Ordering::Relaxed) => return,
                     Err(e) => {
-                        let why = match e.kind() {
-                            ErrorKind::UnexpectedEof => "the instrument closed the connection".to_string(),
-                            _ => e.to_string(),
+                        let e = match e.kind() {
+                            ErrorKind::UnexpectedEof => io::Error::new(e.kind(), "the instrument closed the connection"),
+                            _ => e,
                         };
-                        let _ = out.send(Msg::StreamGone(why, sr835::refused(&e)));
+                        let _ = out.send(Msg::StreamGone(link_no, e));
                         return;
                     }
                 }
@@ -254,49 +295,26 @@ impl Control {
     fn command(&mut self, c: Cmd) -> io::Result<()> {
         match c {
             Cmd::Connect(link) => {
+                self.retry = None;
                 self.leave()?;
                 self.stop_reader();
                 self.dev = None;
                 self.link = Some(link.clone());
                 match self.open(&link) {
                     Ok(()) => self.rates()?,
+                    // All of the instrument's connections in use: one may
+                    // come free.
+                    Err(e) if e.kind() == ErrorKind::ResourceBusy => self.lost(e),
                     Err(e) => self.say(format!("{}: {e}", name(&link)), false),
                 }
             }
-            Cmd::Rejoin => {
-                self.stop_reader();
-                self.dev = None;
-                // Disconnected meanwhile: nothing to make again.
-                let Some(link) = self.link.clone() else { return Ok(()) };
-                let was = self.mode.clone();
-                let start = Instant::now();
-                loop {
-                    thread::sleep(Duration::from_millis(500));
-                    match self.open(&link) {
-                        Ok(()) => break,
-                        Err(e) if sr835::refused(&e) => {
-                            self.say(e.to_string(), false);
-                            return Ok(());
-                        }
-                        Err(e) if start.elapsed() > SWITCH => {
-                            let why = format!("the instrument closed the connection and has not answered for {} s: {e}", SWITCH.as_secs());
-                            self.gone = Some(why.clone());
-                            self.say(why, false);
-                            return Ok(());
-                        }
-                        Err(_) => {}
-                    }
-                }
-                // A program that closes its connections without a change
-                // of mode stopped or was restarted: a fault.
-                match was == self.mode {
-                    true => self.say(format!("the instrument closed the connection with no change of mode ({was}); connected again"), false),
-                    false => self.say(format!("the instrument switched from {was} to {} mode; connected again", self.mode), true),
-                }
-                self.rates()?;
-            }
+            // A stream that ended on a connection since replaced ended
+            // with it.
+            Cmd::Gone(link_no, e) if link_no == self.link_no && self.dev.is_some() => self.lost(e),
+            Cmd::Gone(..) => {}
             Cmd::Reread => {}
             Cmd::Disconnect => {
+                self.retry = None;
                 let left = self.leave();
                 self.stop_reader();
                 (self.dev, self.link, self.gone) = (None, None, None);
@@ -391,6 +409,7 @@ impl Control {
     /// Connects over `link`.  Over Ethernet the stream shares the SCPI
     /// connection, and its reader runs as long as the connection.
     fn try_open(&mut self, link: &Link) -> io::Result<()> {
+        self.link_no += 1;
         let (d, stream) = match link {
             Link::Usb(serial) => (Sr835::usb(serial)?, None),
             Link::Tcp(host) => Sr835::websocket(host).map(|(d, s)| (d, Some(s)))?,
@@ -534,20 +553,66 @@ impl Control {
         }
     }
 
+    /// Drops a link lost, and makes it again unless the instrument
+    /// refused it: the stream too fast for TCP would be refused again.
+    /// The stream settings found stay, to be put back on leaving.
     fn lost(&mut self, e: io::Error) {
         if let Some(r) = self.reader.take() {
             r.stop.store(true, Ordering::Relaxed);
             let _ = self.out.send(Msg::Wire(None));
         }
+        // The link was lost when it last brought anything.
+        let quiet = self.dev.as_ref().and_then(|d| d.quiet()).unwrap_or_default();
+        let made = self.dev.is_some();
         self.dev = None;
-        self.found = None;
-        self.say(format!("link lost: {e}"), false);
+        self.streaming = false;
         self.gone = Some(e.to_string());
+        self.retry = wait(&e, RETRY.0).filter(|_| self.link.is_some()).map(|w| (Instant::now() + w, w));
+        let _ = self.out.send(Msg::Lost(clock(quiet), e.to_string(), self.retry.is_some(), made));
+    }
+
+    /// Tries again to make the link lost; a failed try waits longer before
+    /// the next.
+    fn reconnect(&mut self) {
+        let (Some(link), Some((_, wait_was))) = (self.link.clone(), self.retry) else { return };
+        let was = self.mode.clone();
+        match self.open(&link) {
+            Ok(()) => {
+                self.retry = None;
+                let _ = self.out.send(Msg::Back(clock(Duration::ZERO)));
+                match was == self.mode {
+                    true => self.say("connected again".into(), true),
+                    false => self.say(format!("the instrument switched from {was} to {} mode; connected again", self.mode), true),
+                }
+                if let Err(e) = self.rates() {
+                    self.lost(e);
+                }
+            }
+            Err(e) => {
+                self.retry = wait(&e, (wait_was * 2).min(RETRY.1)).map(|w| (Instant::now() + w, w));
+                match self.retry {
+                    Some((_, w)) => self.say(format!("connecting again failed: {e}; next try in {} s", w.as_secs()), false),
+                    None => self.say(e.to_string(), false),
+                }
+            }
+        }
     }
 
     /// Runs until the window closes, then leaves the stream as it was.
     fn run(mut self, cmds: Receiver<Cmd>) {
-        while let Ok(c) = cmds.recv() {
+        loop {
+            let c = match self.retry {
+                None => cmds.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                Some((due, _)) => cmds.recv_timeout(due.saturating_duration_since(Instant::now())),
+            };
+            let c = match c {
+                Ok(c) => c,
+                Err(RecvTimeoutError::Timeout) => {
+                    self.reconnect();
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             self.done += 1;
             // What a command may change of the analyzer is read back after
             // it; the sidebar's page is read when it opens, too.
@@ -752,6 +817,10 @@ struct App {
     /// The source streamed when the instrument closed the link, while it
     /// is made again.
     rejoining: Option<&'static str>,
+    /// The last time the link was lost: from and, once it was made again,
+    /// to, as times of day; and how many times it was lost.
+    outage: Option<(String, Option<String>)>,
+    outages: u32,
     /// The SR835s on USB to pick from, by serial number.
     choosing: Vec<String>,
     /// FFT mode's sidebar, and the headers it last asked to be watched.
@@ -1106,13 +1175,22 @@ impl App {
         if self.spectra_lost > 0 {
             rate += &format!(", {} spectra lost", self.spectra_lost);
         }
+        if let Some((from, to)) = &self.outage {
+            let times = match (self.outages, to) {
+                (1, Some(to)) => format!("link lost {from}–{to}"),
+                (1, None) => format!("link lost since {from}"),
+                (n, Some(to)) => format!("link lost {n} times, last {from}–{to}"),
+                (n, None) => format!("link lost {n} times, now since {from}"),
+            };
+            rate += &format!("{}{times}", if rate.is_empty() { "" } else { ", " });
+        }
         rate
     }
 
     /// The Rate buttons change the divisor of the demodulators' stream,
     /// which only lock-in mode has.
     fn rate_works(&self) -> bool {
-        self.lockin() && !matches!(self.source, Some("ADC" | "SPECTRA"))
+        self.mode == "LOCKIN" && !matches!(self.source, Some("ADC" | "SPECTRA"))
     }
 
     /// The instrument is in lock-in mode, or not yet heard from.
@@ -1481,7 +1559,7 @@ fn main() -> io::Result<()> {
         let _ = to_main.send(Msg::XGone(gone));
     });
     let (cmds, cmd_rx) = mpsc::channel();
-    let control = Control { dev: None, reader: None, streaming: false, found: None, gone: None, link: None, mode: String::new(), done: 0, watch: Vec::new(), out: tx };
+    let control = Control { dev: None, reader: None, streaming: false, found: None, gone: None, link: None, mode: String::new(), done: 0, watch: Vec::new(), link_no: 0, retry: None, out: tx };
     let control = thread::spawn(move || control.run(cmd_rx));
 
     let start = match address.as_str() {
@@ -1525,6 +1603,8 @@ fn main() -> io::Result<()> {
         awaiting: None,
         stopped: None,
         rejoining: None,
+        outage: None,
+        outages: 0,
         choosing: Vec::new(),
         clicked: None,
         marker_clicked: None,
@@ -1804,16 +1884,27 @@ fn main() -> io::Result<()> {
                 (app.rates, app.rate_n) = (r, n);
             }
             Msg::Data(d) => app.data(d),
-            Msg::StreamGone(e, refused) => {
+            Msg::StreamGone(link_no, e) => {
                 app.wire = None;
-                app.status = (format!("stream ended: {e}"), false);
-                // The link is made again, and the stream picked for the
-                // mode the instrument is in then; a refusal would only
-                // meet the same refusal again.
-                app.rejoining = app.source.take().filter(|_| !refused);
-                if app.rejoining.is_some() && app.link.is_some() {
-                    app.status = (format!("{e}; connecting again"), true);
-                    app.send(Cmd::Rejoin);
+                app.send(Cmd::Gone(link_no, e));
+            }
+            Msg::Lost(at, why, again, made) => {
+                // The stream picked again once the link is back, for the
+                // mode the instrument is in then.
+                app.rejoining = app.source.take().filter(|_| again);
+                let next = if again { "; connecting again" } else { "" };
+                app.status = match made {
+                    true => {
+                        app.outage = Some((at.clone(), None));
+                        app.outages += 1;
+                        (format!("link lost at {at}: {why}{next}"), false)
+                    }
+                    false => (format!("{why}{next}"), false),
+                };
+            }
+            Msg::Back(at) => {
+                if let Some(o) = &mut app.outage {
+                    o.1 = Some(at);
                 }
             }
             Msg::Wire(w) => app.wire = w,

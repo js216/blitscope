@@ -57,7 +57,7 @@ enum Port {
     /// The device node, and the node's path, which goes when the
     /// instrument disconnects.
     Usb(File, PathBuf),
-    Ws(TcpStream, Receiver<Vec<u8>>, ws::Ended),
+    Ws(ws::Writer, Receiver<Vec<u8>>, ws::Ended, ws::Heard),
 }
 
 pub struct Sr835 {
@@ -81,9 +81,9 @@ impl Sr835 {
 
     /// The WebSocket on port 9000 of `host`: its SCPI, and its stream.
     pub fn websocket(host: &str) -> io::Result<(Sr835, Stream)> {
-        let (w, answers, data, end) = ws::open(host)?;
-        let stats = w.try_clone()?;
-        Ok((Sr835 { port: Port::Ws(w, answers, end.clone()) }, Stream::websocket(data, end, stats)))
+        let (w, answers, data, end, heard) = ws::open(host)?;
+        let stats = w.lock().expect("never poisoned").try_clone()?;
+        Ok((Sr835 { port: Port::Ws(w, answers, end.clone(), heard) }, Stream::websocket(data, end, stats)))
     }
 
     /// Opens the first SR835 the usbtmc driver has bound.
@@ -108,7 +108,15 @@ impl Sr835 {
         match &mut self.port {
             Port::Tcp(s) => s.get_mut().write_all(line.as_bytes()),
             Port::Usb(f, _) => f.write_all(line.as_bytes()),
-            Port::Ws(w, _, _) => ws::send(w, cmd),
+            Port::Ws(w, ..) => ws::send(w, cmd),
+        }
+    }
+
+    /// How long the WebSocket has brought nothing at all; none over USB.
+    pub fn quiet(&self) -> Option<std::time::Duration> {
+        match &self.port {
+            Port::Ws(.., heard) => Some(heard.lock().expect("never poisoned").elapsed()),
+            _ => None,
         }
     }
 
@@ -205,7 +213,7 @@ impl Sr835 {
                     }
                 }
             }
-            Port::Ws(_, answers, end) => answers.recv_timeout(TIMEOUT).map_err(|e| match e {
+            Port::Ws(_, answers, end, _) => answers.recv_timeout(TIMEOUT).map_err(|e| match e {
                 RecvTimeoutError::Timeout => io::Error::from(io::ErrorKind::TimedOut),
                 RecvTimeoutError::Disconnected => ws::ended(end),
             }),
@@ -235,7 +243,7 @@ impl Sr835 {
                     }
                 }
             }
-            Port::Ws(_, answers, _) => loop {
+            Port::Ws(_, answers, ..) => loop {
                 match answers.recv_timeout(end.saturating_duration_since(Instant::now())) {
                     Ok(_) => {}
                     Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -293,8 +301,8 @@ impl Sr835 {
 impl Drop for Sr835 {
     /// Ends the thread that reads a WebSocket.
     fn drop(&mut self) {
-        if let Port::Ws(w, _, _) = &self.port {
-            let _ = w.shutdown(std::net::Shutdown::Both);
+        if let Port::Ws(w, ..) = &self.port {
+            let _ = w.lock().expect("never poisoned").shutdown(std::net::Shutdown::Both);
         }
     }
 }

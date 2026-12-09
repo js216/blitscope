@@ -529,18 +529,24 @@ impl Trace {
         self.per_bin = per;
     }
 
-    fn span(&self) -> u64 {
-        BINS as u64 * self.per_bin
+    /// The records a screen holds: the time base's, whatever whole number
+    /// of records a bin takes.
+    fn span(&self) -> f64 {
+        match self.rate > 0.0 {
+            true => self.rate * TIME_DIV[self.div] * DIVS,
+            false => (BINS as u64 * self.per_bin) as f64,
+        }
     }
 
     pub fn add(&mut self, k: &Chunk) {
         self.lost += k.lost as u64;
         // An index behind the last means the stream started again, counting
-        // from 0, as it does when it is turned on again: the chart goes on
-        // from where it was, with a break.
+        // from 0, as it does when it is turned on again or the link was
+        // made again: the chart goes on after a break as long as the time
+        // without records.
         let (mut at, restart) = match self.next {
             Some((n, at)) if k.index.wrapping_sub(n) < 1 << 31 => (at + k.index.wrapping_sub(n) as u64, k.restart),
-            Some((_, at)) => (at, true),
+            Some((_, at)) => (at + (self.heard.elapsed().as_secs_f64() * self.rate) as u64, true),
             None => (0, k.restart),
         };
         for (i, &[x, y]) in k.records.iter().enumerate() {
@@ -561,7 +567,7 @@ impl Trace {
         }
         self.next = Some((k.index.wrapping_add(k.records.len() as u32), at));
         self.heard = Instant::now();
-        while self.bins.front().is_some_and(|(s, _)| s + 2 * self.span() < at) {
+        while self.bins.front().is_some_and(|(s, _)| (s + 2 * self.span() as u64) < at) {
             self.bins.pop_front();
         }
     }
@@ -577,7 +583,7 @@ impl Trace {
             false => newest,
         };
         let moved = self.head + (now - self.drawn).as_secs_f64() * self.rate;
-        self.head = match (moved - target).abs() < self.span() as f64 / 4.0 {
+        self.head = match (moved - target).abs() < self.span() / 4.0 {
             true => moved + (target - moved) * 0.1,
             false => target,
         }
@@ -591,7 +597,7 @@ impl Trace {
         let side = if self.xy { r.h.min(r.w / 3) } else { -8 };
         let chart = Rect { w: r.w - side - 8, ..r };
         let head = self.advance();
-        let span = self.span() as f64;
+        let span = self.span();
         // A column for each screen pixel across the chart.
         let cols = inside(c.phys(chart));
         if cols == 0 || chart.h < 3 {
