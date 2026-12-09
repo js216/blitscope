@@ -25,6 +25,13 @@ const VENDOR: &str = "06b5";
 const PRODUCT: &str = "5835";
 const PORT: u16 = 5025;
 
+/// Whether the instrument refused the connection or its stream, with a
+/// WebSocket Close: the stream is too fast for TCP, or all four of its
+/// connections are in use.  Connecting again meets the same refusal.
+pub fn refused(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ResourceBusy)
+}
+
 /// The highest frequency FFT mode's analyzer shows, in Hz.
 pub const FFT_TOP: f64 = 1_855_468.75;
 

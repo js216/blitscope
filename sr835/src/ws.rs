@@ -16,12 +16,12 @@ pub(crate) const PORT: u16 = 9000;
 /// bytes, and the reason the connection ended once it has.
 pub(crate) type Parts = (TcpStream, Receiver<Vec<u8>>, Receiver<Vec<u8>>, Ended);
 
-pub(crate) type Ended = Arc<Mutex<Option<String>>>;
+pub(crate) type Ended = Arc<Mutex<Option<(io::ErrorKind, String)>>>;
 
 /// Why the connection ended, for whoever finds it gone.
 pub(crate) fn ended(e: &Ended) -> io::Error {
-    let why = e.lock().expect("never poisoned").clone().unwrap_or_else(|| "the WebSocket closed".into());
-    io::Error::new(io::ErrorKind::ConnectionAborted, why)
+    let (kind, why) = e.lock().expect("never poisoned").clone().unwrap_or((io::ErrorKind::ConnectionAborted, "the WebSocket closed".into()));
+    io::Error::new(kind, why)
 }
 
 pub(crate) fn open(host: &str) -> io::Result<Parts> {
@@ -50,7 +50,7 @@ pub(crate) fn open(host: &str) -> io::Result<Parts> {
     let why = end.clone();
     thread::spawn(move || {
         let e = read(r, pong, &texts, &bytes).expect_err("reading ends only with an error");
-        *why.lock().expect("never poisoned") = Some(e.to_string());
+        *why.lock().expect("never poisoned") = Some((e.kind(), e.to_string()));
     });
     Ok((s, answers, data, end))
 }
@@ -100,7 +100,14 @@ fn read(mut r: BufReader<TcpStream>, mut w: TcpStream, answers: &Sender<Vec<u8>>
             8 => {
                 let code = payload.get(..2).map_or(0, |c| u16::from_be_bytes([c[0], c[1]]));
                 let why = String::from_utf8_lossy(payload.get(2..).unwrap_or(&[])).into_owned();
-                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, format!("the WebSocket closed ({code}) {why}")));
+                // The instrument refuses a client with 1008, the stream
+                // too fast for TCP, or 1013, all its connections in use.
+                let kind = match code {
+                    1008 => io::ErrorKind::PermissionDenied,
+                    1013 => io::ErrorKind::ResourceBusy,
+                    _ => io::ErrorKind::ConnectionAborted,
+                };
+                return Err(io::Error::new(kind, format!("the WebSocket closed ({code}) {why}")));
             }
             9 => w.write_all(&frame(0x8A, &payload))?,
             _ => {}

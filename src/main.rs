@@ -99,7 +99,8 @@ enum Msg {
     /// The bits a second that come in on the link, overhead and all; none
     /// while no stream is read.
     Wire(Option<f64>),
-    StreamGone(String),
+    /// The stream ended, why, and whether the instrument refused it.
+    StreamGone(String, bool),
     /// The instrument refused the source picked.
     Refused,
     /// The instrument's mode, as SYSTem:MODE? names it.
@@ -241,7 +242,7 @@ impl Control {
                             ErrorKind::UnexpectedEof => "the instrument closed the connection".to_string(),
                             _ => e.to_string(),
                         };
-                        let _ = out.send(Msg::StreamGone(why));
+                        let _ = out.send(Msg::StreamGone(why, sr835::refused(&e)));
                         return;
                     }
                 }
@@ -273,6 +274,10 @@ impl Control {
                     thread::sleep(Duration::from_millis(500));
                     match self.open(&link) {
                         Ok(()) => break,
+                        Err(e) if sr835::refused(&e) => {
+                            self.say(e.to_string(), false);
+                            return Ok(());
+                        }
                         Err(e) if start.elapsed() > SWITCH => {
                             let why = format!("the instrument closed the connection and has not answered for {} s: {e}", SWITCH.as_secs());
                             self.gone = Some(why.clone());
@@ -373,9 +378,19 @@ impl Control {
         Ok(())
     }
 
+    /// Connects over `link`, or is left unconnected, and why.
+    fn open(&mut self, link: &Link) -> io::Result<()> {
+        let r = self.try_open(link);
+        if let Err(e) = &r {
+            self.dev = None;
+            self.gone = Some(e.to_string());
+        }
+        r
+    }
+
     /// Connects over `link`.  Over Ethernet the stream shares the SCPI
     /// connection, and its reader runs as long as the connection.
-    fn open(&mut self, link: &Link) -> io::Result<()> {
+    fn try_open(&mut self, link: &Link) -> io::Result<()> {
         let (d, stream) = match link {
             Link::Usb(serial) => (Sr835::usb(serial)?, None),
             Link::Tcp(host) => Sr835::websocket(host).map(|(d, s)| (d, Some(s)))?,
@@ -422,6 +437,7 @@ impl Control {
             thread::sleep(Duration::from_millis(500));
             match self.open(&link) {
                 Ok(()) => break,
+                Err(e) if sr835::refused(&e) => return Err(e),
                 Err(e) if start.elapsed() > SWITCH => {
                     let why = format!("{mode} mode did not answer within {} s: {e}", SWITCH.as_secs());
                     return Err(io::Error::new(ErrorKind::NotConnected, why));
@@ -1788,12 +1804,13 @@ fn main() -> io::Result<()> {
                 (app.rates, app.rate_n) = (r, n);
             }
             Msg::Data(d) => app.data(d),
-            Msg::StreamGone(e) => {
+            Msg::StreamGone(e, refused) => {
                 app.wire = None;
                 app.status = (format!("stream ended: {e}"), false);
                 // The link is made again, and the stream picked for the
-                // mode the instrument is in then.
-                app.rejoining = app.source.take();
+                // mode the instrument is in then; a refusal would only
+                // meet the same refusal again.
+                app.rejoining = app.source.take().filter(|_| !refused);
                 if app.rejoining.is_some() && app.link.is_some() {
                     app.status = (format!("{e}; connecting again"), true);
                     app.send(Cmd::Rejoin);
