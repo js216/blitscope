@@ -1,0 +1,9 @@
+#!/bin/sh
+# Refuse a commit whose title is 50 characters or more, whose second line
+# is not blank, or whose body has a line of 72 characters or more.
+awk '/^# -+ >8 -+$/ { exit bad }
+/^#/ { next }
+NR == 1 && length >= 50 { print "title is " length " characters, keep it under 50"; bad = 1 }
+NR == 2 && length > 0 { print "leave the line after the title blank"; bad = 1 }
+NR > 2 && length >= 72 { print "line " NR " is " length " characters, keep it under 72"; bad = 1 }
+END { exit bad }' "$1" >&2
